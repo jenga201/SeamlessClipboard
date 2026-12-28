@@ -1,52 +1,126 @@
 # Seamless Clipboard
 
-Copy on one computer, paste on another, with nothing to click. For Windows and Linux.
+Copy on one computer, paste on another, with nothing to click. For two or more computers with Windows or Linux, on
+one local network. No server, no account, no cloud.
 
-**Status:** early. The only thing here is `clipprobe`, a test that shows if a background process can watch and set
-the clipboard on a Linux desktop. Nothing is sent over the network yet.
+**Status:** early. Plain text of any size works. Images, formatted text, files and folders are planned, not built.
+There are no packages and no automatic start yet.
 
-## clipprobe
+## How it works
 
-Build it with Docker:
+1. You copy. The program tells all your other computers: "I am the live one", with the size of the text. Text up to
+   1 MB goes along at once.
+2. Each computer puts that content on its own clipboard.
+3. You paste. Longer text comes from the live computer at that moment.
+
+The latest copy wins, on every computer. After sleep or a network break, the computers connect again and agree on the
+latest copy.
+
+- **Nothing is filtered.** Passwords are shared like all other text.
+- **If a program clears the clipboard**, as password managers do, the others are cleared too. This works on Windows
+  and X11. On Wayland, a program cannot see the difference between a clear and a closed application, so nothing is
+  cleared there.
+- **If the live computer is off**, text up to 1 MB still pastes. A paste of longer text stays empty after at most
+  about 5 seconds.
+- **Images and files that you copy** stay on that computer for now.
+
+## Set up
+
+Build it with Docker. This makes the programs for Linux and Windows in `bin/`:
 
 ```
-docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -e CGO_ENABLED=0 -v "$PWD":/src -w /src \
-    golang:1.27-alpine go build -trimpath -o bin/clipprobe ./cmd/clipprobe
+docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -e CGO_ENABLED=0 -v "$PWD":/src -w /src golang:1.27-alpine \
+    sh -c 'go build -trimpath -o bin/ ./cmd/... && GOOS=windows go build -trimpath -o bin/ ./cmd/...'
 ```
 
-`bin/clipprobe` has no dependencies. Run it in a terminal on the desktop to test:
+On each computer:
 
-| Command | What it does |
+1. Run `seamless-clipboard init`. It makes a key, and prints the path of the config file and the fingerprint.
+2. Add all other computers to the config file, with their fingerprints.
+3. Run `seamless-clipboard run`.
+
+```json
+{
+  "listen": "192.168.1.10:7719",
+  "inline_limit": 1048576,
+  "peers": [
+    {"name": "laptop", "address": "192.168.1.11:7719", "fingerprint": "64 hexadecimal digits"}
+  ]
+}
+```
+
+| Setting | Meaning |
 |---|---|
-| `clipprobe test` | Checks both directions, step by step. It replaces the content of the clipboard. |
-| `clipprobe watch` | Prints each clipboard change |
-| `clipprobe set <text>` | Offers text, and prints each time an application asks for it |
+| `listen` | Address of this computer. Leave it empty if this computer only connects to others, for example behind a closed firewall |
+| `inline_limit` | Text up to this many bytes goes to all computers at once. At most 16 MB |
+| `address` | Address of the other computer. Leave it empty if only the other computer can connect |
 
-It never prints the content of the clipboard, only its size and formats. It handles plain text only.
+Turn off other tools that share the clipboard, such as the clipboard plugin of KDE Connect.
 
-## Desktops
+## Network traffic
 
-`test/run.sh` tests `clipprobe` on headless desktops in Docker, on Ubuntu 24.04 and 26.04. All pass:
+The program sends short text to all computers. It sends longer content only to a computer where something asks for
+it. That is normally a paste, but some desktops ask as soon as there is new content, because they keep a copy for
+the time after an application closes, or for a clipboard history. The program cannot tell this from a paste.
 
-| Desktop | How it works |
+| Who asks without a paste | For what | State |
+|---|---|---|
+| GNOME | Text of any size. It keeps at most 4 MB, but this program gets the whole text for it | Tested, 20 MB on GNOME 50 |
+| GNOME | One image, if there is no text. It keeps at most 200 MB | Expected, from the source code of GNOME |
+| KDE clipboard history (Klipper) | Text | Tested on Plasma 5.27, with short text |
+| KDE clipboard history (Klipper) | Images: no, unless you change its settings | Expected, from its source code |
+| Windows clipboard history (Win+V) | Not known yet | Not tested |
+| X11, Sway, and KDE without the history | Nothing | Tested |
+
+**Worst case:** the size of the content, times the number of other computers. Examples for one Windows computer and
+three GNOME computers, when you copy on Windows:
+
+| You copy | Sent at once, without a paste |
 |---|---|
-| X11 | XFixes |
-| Sway 1.9, KDE Plasma 5.27 | `wlr-data-control-unstable-v1` |
-| Sway 1.11, KDE Plasma 6.6 | `ext-data-control-v1` |
-| GNOME 46 and 50 on Wayland | XFixes through Xwayland. GNOME has no data-control protocol. |
+| A sentence | Less than 1 KB to each computer |
+| 1 MB of text | 3 MB |
+| 20 MB of text | 60 MB |
+| A 200 MB image inside an application (not built yet) | 600 MB |
+| A 200 MB file, or 100 GB of files (not built yet) | Only names and sizes. The content goes to the computer where you paste |
 
-On GNOME, the test copies and pastes through the shell, not through an application window.
+Each text is fetched once for each computer, also if you paste it several times.
 
-## Content that is fetched at paste time
+## Security
 
-A program can offer content without having it, and get it when an application pastes. Some desktops ask for the
-content as soon as it is offered, without a paste:
-
-- **GNOME** keeps a copy of text up to 4 MB, or else of an image up to 200 MB.
-- **KDE's clipboard history** (Klipper) reads text. It ignores images by default.
+- All connections use TLS 1.3. Both sides must show a key from the config of the other. A computer with another key is
+  refused before any clipboard data is sent.
+- The program only listens on one fixed address, and only talks to private network addresses.
+- On Windows, shared content is marked so that Windows does not upload it to Microsoft's cloud clipboard.
+- The log has sizes and computer names, never content.
+- Other programs of the same user can read the clipboard, as on every desktop.
 
 ## Local copy and paste
 
-The tests also check that copy and paste between local applications works while `clipprobe` runs, and after it
-crashes. If it crashes while its own text is on the clipboard, GNOME keeps that text. On the other desktops the
-clipboard is empty until the next copy.
+The program works next to the clipboard of the system and its history tools. Copy and paste between local
+applications keeps working while it runs, and after it crashes. If it crashes while shared text is on the clipboard,
+GNOME keeps that text. On the other Linux desktops the clipboard is empty until the next copy.
+
+While an application waits for long text from another computer, it can look frozen.
+
+## Desktops
+
+| Desktop | How it works |
+|---|---|
+| Windows 11 | Clipboard listener and delayed rendering |
+| X11 | XFixes |
+| Sway 1.9, KDE Plasma 5.27 | `wlr-data-control-unstable-v1` |
+| Sway 1.11, KDE Plasma 6.6 | `ext-data-control-v1` |
+| GNOME 46 and 50 on Wayland | XFixes through Xwayland. GNOME has no data-control protocol |
+
+`clipprobe test` checks a desktop, step by step. It replaces the content of the clipboard.
+
+## Tests
+
+| Command | What it checks |
+|---|---|
+| `go test -race ./...` | Which copy wins, echo loops, reconnect, refused computers |
+| `test/run.sh` | The clipboard on each Linux desktop, on Ubuntu 24.04 and 26.04, in Docker |
+| `test/group.sh` | Three computers in Docker: X11, KDE and GNOME |
+| `GOOS=windows go test -c ./internal/clip` | Makes a program that tests the clipboard on Windows. It uses a clipboard of its own, not yours |
+
+On GNOME, the tests copy and paste through the shell, not through an application window.

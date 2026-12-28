@@ -1,7 +1,6 @@
 #!/bin/bash
 # Tests seamless-clipboard with three computers in Docker: X11, KDE and GNOME.
 # The GNOME computer does not listen, like a laptop with a closed firewall.
-# With an extra Windows computer, see docs in README.
 cd "$(dirname "$0")/.." || exit 1
 port=7719
 names=(x11 kwin gnome)
