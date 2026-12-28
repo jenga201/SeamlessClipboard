@@ -5,7 +5,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -o /clipprobe ./cmd/clipprobe
+RUN CGO_ENABLED=0 go build -trimpath -o /out/ ./cmd/...
 
 FROM $BASE
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -15,7 +15,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 # KWin asks for a capability that containers do not have. It runs without it.
 RUN setcap -r /usr/bin/kwin_wayland \
  && useradd -m tester && install -d -o tester -m 700 /run/tester && install -d /run/dbus
-COPY --from=build /clipprobe /usr/local/bin/
+COPY --from=build /out/ /usr/local/bin/
 COPY test/*.sh /test/
 ENV XDG_RUNTIME_DIR=/run/tester
 ENTRYPOINT ["/test/entrypoint.sh"]
