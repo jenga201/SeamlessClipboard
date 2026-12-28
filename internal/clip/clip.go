@@ -1,81 +1,69 @@
-// Package clip watches and sets the Linux clipboard from a background process.
+// Package clip watches and sets the clipboard from a background process.
 //
-// It has two backends. The Wayland backend uses the data-control protocol,
-// which needs no window and no focus. The X11 backend uses XFixes, and also
-// covers GNOME on Wayland, where it talks to Xwayland.
+// On Linux it has two backends. The Wayland backend uses the data-control
+// protocol, which needs no window and no focus. The X11 backend uses XFixes,
+// and also covers GNOME on Wayland, where it talks to Xwayland. On Windows it
+// uses a message-only window.
 package clip
 
 import (
 	"errors"
-	"fmt"
 	"slices"
+	"strings"
+	"time"
 )
 
 // Marker is an extra format on everything this program puts on the clipboard.
 // It lets the program recognise its own content and not send it back.
 const Marker = "application/x-seamless-clipboard"
 
-// maxText is the most text that is read.
-const maxText = 1 << 20
+// stallTimeout ends a transfer when the other side stops answering.
+const stallTimeout = 5 * time.Second
 
-// textTypes are the plain text formats, best first.
-var textTypes = []string{"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"}
+var errStalled = errors.New("the application did not answer")
 
 // Change is one clipboard change.
 type Change struct {
-	Types []string // offered formats
-	Text  string   // plain text, if there is any and it was read
-	Own   bool     // this program set the content
-	Err   error    // the content could not be read
+	Types   []string // offered formats
+	Text    string   // plain text, with \n line ends
+	HasText bool     // Text was read; false for images and files
+	Cleared bool     // the clipboard was cleared on purpose
+	Own     bool     // this program set the content
+	Err     error    // the text could not be read
 }
 
-// Clipboard is a connection to the clipboard.
+// ReadFunc gives the text of an offer. It is called when an application asks
+// for the text, possibly several times and at the same time.
+type ReadFunc func() (string, error)
+
+// Clipboard is a connection to the clipboard. The process must keep running
+// while its content is on the clipboard.
 type Clipboard interface {
 	Name() string
-	Changes() <-chan Change // closed when the connection ends
 
-	// Offer puts text on the clipboard. The text itself is not needed yet: read
-	// is called, in its own goroutine, each time an application asks for it.
-	// The process must keep running to answer.
-	Offer(read func() (string, error)) error
+	// Changes gives each change after Open, but not the content from before.
+	// It is closed when the connection ends.
+	Changes() <-chan Change
 
-	Err() error // why Changes was closed
-}
+	// Offer puts text on the clipboard. An application that pastes waits
+	// until read returns, and gets nothing if it returns an error.
+	Offer(read ReadFunc) error
 
-var errTooLarge = errors.New("text is larger than 1 MiB")
+	// Withdraw empties the clipboard if it still has the last offer.
+	Withdraw() error
 
-// Open connects to the clipboard. The backend is "wayland", "x11" or "auto".
-// "auto" tries Wayland first and then X11.
-func Open(backend string) (Clipboard, error) {
-	switch backend {
-	case "wayland":
-		return openWayland()
-	case "x11":
-		return openX11()
-	case "auto":
-		w, werr := openWayland()
-		if werr == nil {
-			return w, nil
-		}
-		x, xerr := openX11()
-		if xerr == nil {
-			return x, nil
-		}
-		return nil, fmt.Errorf("no usable clipboard\n  wayland: %w\n  x11: %w", werr, xerr)
-	}
-	return nil, fmt.Errorf("unknown backend %q", backend)
+	// Err tells why Changes was closed.
+	Err() error
 }
 
 func newChange(types []string) Change {
 	return Change{Types: types, Own: slices.Contains(types, Marker)}
 }
 
-// textType returns the best plain text format in types, or "".
-func textType(types []string) string {
-	for _, t := range textTypes {
-		if slices.Contains(types, t) {
-			return t
-		}
-	}
-	return ""
+// normalize makes text the same on all systems: valid UTF-8 with \n line ends,
+// and without the ending zero that some applications add.
+func normalize(b []byte) string {
+	s := strings.ToValidUTF8(string(b), "\uFFFD")
+	s = strings.TrimRight(s, "\x00")
+	return strings.ReplaceAll(s, "\r\n", "\n")
 }

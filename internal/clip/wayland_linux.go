@@ -1,6 +1,7 @@
 package clip
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -34,16 +35,15 @@ const (
 	offerDestroy        = 1
 
 	// Events.
-	displayError     = 0
-	registryGlobal   = 0
-	deviceDataOffer  = 0
-	deviceSelection  = 1
-	deviceFinished   = 2
-	devicePrimary    = 3
-	sourceSend       = 0
-	sourceCancelled  = 1
-	offerOffer       = 0
-	readTextDeadline = 5 * time.Second
+	displayError    = 0
+	registryGlobal  = 0
+	deviceDataOffer = 0
+	deviceSelection = 1
+	deviceFinished  = 2
+	devicePrimary   = 3
+	sourceSend      = 0
+	sourceCancelled = 1
+	offerOffer      = 0
 )
 
 type wayland struct {
@@ -57,12 +57,14 @@ type wayland struct {
 	err     error // set before changes is closed
 
 	device uint32
+	skip   bool                // do not report the clipboard content
 	offers map[uint32][]string // formats per offer; read loop only
 
 	mu      sync.Mutex // guards everything below, and writes to conn
 	nextID  uint32
 	manager uint32
-	sources map[uint32]func() (string, error) // content per live source
+	sources map[uint32]ReadFunc // content per live source
+	current uint32              // the source on the clipboard, or 0
 }
 
 func openWayland() (Clipboard, error) {
@@ -82,7 +84,7 @@ func openWayland() (Clipboard, error) {
 		changes: make(chan Change, 16),
 		offers:  map[uint32][]string{},
 		nextID:  registryID + 1,
-		sources: map[uint32]func() (string, error){},
+		sources: map[uint32]ReadFunc{},
 	}
 	if err := w.setup(); err != nil {
 		conn.Close()
@@ -102,29 +104,19 @@ type global struct {
 }
 
 func (w *wayland) setup() error {
-	callback := w.newID()
-	w.send(displayID, displayGetRegistry, nil, uint32(registryID))
-	if err := w.send(displayID, displaySync, nil, callback); err != nil {
-		return err
-	}
 	globals := map[string]global{}
-	for {
-		obj, op, args, err := w.next()
-		if err != nil {
-			return err
-		}
-		if obj == callback {
-			break
-		}
-		if obj == displayID && op == displayError {
-			return protocolError(args)
-		}
+	w.send(displayID, displayGetRegistry, nil, uint32(registryID))
+	err := w.roundTrip(func(obj uint32, op uint16, args *message) error {
 		if obj == registryID && op == registryGlobal {
 			g := global{name: args.uint(), iface: args.string()}
 			if _, ok := globals[g.iface]; !ok {
 				globals[g.iface] = g
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	seat, ok := globals["wl_seat"]
 	if !ok {
@@ -146,7 +138,35 @@ func (w *wayland) setup() error {
 	w.device = w.newID()
 	w.bind(seat, seatID)
 	w.bind(manager, w.manager)
-	return w.send(w.manager, managerGetDevice, nil, w.device, seatID)
+	w.send(w.manager, managerGetDevice, nil, w.device, seatID)
+	// The compositor first tells what is on the clipboard already. Skip it.
+	w.skip = true
+	err = w.roundTrip(w.handle)
+	w.skip = false
+	return err
+}
+
+// roundTrip handles events until the compositor has done all earlier requests.
+func (w *wayland) roundTrip(handle func(uint32, uint16, *message) error) error {
+	callback := w.newID()
+	if err := w.send(displayID, displaySync, nil, callback); err != nil {
+		return err
+	}
+	for {
+		obj, op, args, err := w.next()
+		if err != nil {
+			return err
+		}
+		if obj == callback {
+			return nil
+		}
+		if obj == displayID && op == displayError {
+			return protocolError(args)
+		}
+		if err := handle(obj, op, args); err != nil {
+			return err
+		}
+	}
 }
 
 // bind always asks for version 1, which has all that is needed here.
@@ -154,16 +174,27 @@ func (w *wayland) bind(g global, id uint32) {
 	w.send(registryID, registryBind, nil, g.name, g.iface, uint32(1), id)
 }
 
-func (w *wayland) Offer(read func() (string, error)) error {
+func (w *wayland) Offer(read ReadFunc) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	source := w.newID()
 	w.sources[source] = read
+	w.current = source
 	w.send(w.manager, managerCreateSource, nil, source)
 	for _, t := range append([]string{Marker, "STRING", "TEXT"}, textTypes...) {
 		w.send(source, sourceOffer, nil, t)
 	}
 	return w.send(w.device, deviceSetSelection, nil, source)
+}
+
+func (w *wayland) Withdraw() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.current == 0 {
+		return nil
+	}
+	w.current = 0
+	return w.send(w.device, deviceSetSelection, nil, uint32(0))
 }
 
 func (w *wayland) run() {
@@ -197,11 +228,18 @@ func (w *wayland) handle(obj uint32, op uint16, args *message) error {
 			w.offers[args.uint()] = nil
 		case deviceSelection:
 			offer := args.uint()
-			if offer == 0 {
-				w.changes <- Change{} // the clipboard is empty
-				return nil
+			switch {
+			case offer == 0:
+				// Cleared, or the application closed. Wayland does not tell
+				// which, so this is not reported as cleared.
+				if !w.skip {
+					w.changes <- Change{}
+				}
+			case w.skip:
+				w.dropOffer(offer)
+			default:
+				w.changed(offer)
 			}
-			w.changed(offer)
 		case devicePrimary: // middle-click selection, not the clipboard
 			if offer := args.uint(); offer != 0 {
 				w.dropOffer(offer)
@@ -237,6 +275,9 @@ func (w *wayland) handle(obj uint32, op uint16, args *message) error {
 		case sourceCancelled: // something else was copied
 			w.send(obj, sourceDestroy, nil)
 			delete(w.sources, obj)
+			if w.current == obj {
+				w.current = 0
+			}
 		}
 	}
 	return nil
@@ -264,20 +305,32 @@ func (w *wayland) changed(offer uint32) {
 	w.dropOffer(offer)
 
 	// The read loop waits here, so changes stay in order. The content is never
-	// our own, which would need the read loop to answer. The deadline covers an
-	// application that never answers.
-	r.SetReadDeadline(time.Now().Add(readTextDeadline))
-	data, err := io.ReadAll(io.LimitReader(r, maxText+1))
+	// our own, which would need the read loop to answer.
+	data, err := readAll(r)
 	r.Close()
-	switch {
-	case err != nil:
+	if err != nil {
 		c.Err = err
-	case len(data) > maxText:
-		c.Err = errTooLarge
-	default:
-		c.Text = string(data)
+	} else {
+		c.Text, c.HasText = normalize(data), true
 	}
 	w.changes <- c
+}
+
+// readAll reads until the end, and gives up when no data comes.
+func readAll(r *os.File) ([]byte, error) {
+	var b bytes.Buffer
+	for {
+		r.SetReadDeadline(time.Now().Add(stallTimeout))
+		_, err := io.CopyN(&b, r, 64<<10)
+		switch {
+		case err == io.EOF:
+			return b.Bytes(), nil
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			return nil, errStalled
+		case err != nil:
+			return nil, err
+		}
+	}
 }
 
 func (w *wayland) dropOffer(id uint32) {

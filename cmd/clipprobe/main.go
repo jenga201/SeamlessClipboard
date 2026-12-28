@@ -1,11 +1,12 @@
 // Command clipprobe tests if a background process can watch and set the
-// clipboard on this Linux desktop.
+// clipboard on this desktop.
 package main
 
 import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -25,8 +26,9 @@ Flags:
 `
 
 func main() {
-	backend := flag.String("backend", "auto", "auto, wayland or x11")
+	backend := flag.String("backend", "auto", "auto, or on Linux wayland or x11")
 	delay := flag.Duration("delay", 0, "wait this long before giving text to an application, like a slow network")
+	repeat := flag.Int("repeat", 1, "with set: offer the text this many times over, to test large text")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
 		flag.PrintDefaults()
@@ -40,7 +42,7 @@ func main() {
 		run = watch
 	case cmd == "set" && flag.NArg() == 2:
 		run = func(c clip.Clipboard) error {
-			if err := c.Offer(serve(flag.Arg(1), *delay)); err != nil {
+			if err := c.Offer(serve(strings.Repeat(flag.Arg(1), *repeat), *delay)); err != nil {
 				return err
 			}
 			return watch(c)
@@ -49,7 +51,9 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	fmt.Printf("session  %s, %s\n", env("XDG_CURRENT_DESKTOP"), env("XDG_SESSION_TYPE"))
+	if runtime.GOOS == "linux" {
+		fmt.Printf("session  %s, %s\n", env("XDG_CURRENT_DESKTOP"), env("XDG_SESSION_TYPE"))
+	}
 	c, err := clip.Open(*backend)
 	if err == nil {
 		fmt.Printf("backend  %s\n", c.Name())
@@ -95,28 +99,20 @@ func describe(ch clip.Change) string {
 		return "changed, not readable: " + ch.Err.Error() + formats
 	case ch.Own:
 		return "own content"
+	case ch.Cleared:
+		return "cleared"
 	case len(ch.Types) == 0:
 		return "empty"
+	case !ch.HasText:
+		return "changed, no text" + formats
 	}
 	return fmt.Sprintf("changed, %d bytes of text%s", len(ch.Text), formats)
 }
 
 func test(c clip.Clipboard) error {
 	fmt.Print("\n1. Copy some text in any application (60 seconds).\n")
-	// The content from before the start may arrive first. Skip it.
-	settle := time.After(500 * time.Millisecond)
-	for settled := false; !settled; {
-		select {
-		case _, ok := <-c.Changes():
-			if !ok {
-				return c.Err()
-			}
-		case <-settle:
-			settled = true
-		}
-	}
 	if err := wait(c, 60*time.Second, func(ch clip.Change) bool {
-		return ch.Text != "" && ch.Err == nil
+		return ch.HasText
 	}); err != nil {
 		return fmt.Errorf("no copied text was seen: %w", err)
 	}
