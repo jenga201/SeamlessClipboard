@@ -99,8 +99,6 @@ func describe(ch clip.Change) string {
 		return "changed, not readable: " + ch.Err.Error() + formats
 	case ch.Own:
 		return "own content"
-	case ch.Cleared:
-		return "cleared"
 	case len(ch.Types) == 0:
 		return "empty"
 	case !ch.HasText:

@@ -25,14 +25,13 @@ const (
 // Message is one message between two computers. What the fields mean is up to
 // the user of this package. An empty Type is a ping.
 type Message struct {
-	Type    string `json:"type,omitempty"`
-	ID      uint64 `json:"id,omitempty"`
-	Origin  string `json:"origin,omitempty"`
-	Time    int64  `json:"time,omitempty"`
-	Size    int    `json:"size,omitempty"`
-	Cleared bool   `json:"cleared,omitempty"`
-	Error   string `json:"error,omitempty"`
-	Body    []byte `json:"-"`
+	Type   string `json:"type,omitempty"`
+	ID     uint64 `json:"id,omitempty"`
+	Origin string `json:"origin,omitempty"`
+	Time   int64  `json:"time,omitempty"`
+	Size   int    `json:"size,omitempty"`
+	Error  string `json:"error,omitempty"`
+	Body   []byte `json:"-"`
 }
 
 // Conn is a connection to a trusted computer.

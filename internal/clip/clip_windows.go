@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -334,10 +333,6 @@ func readChange() Change {
 		hasFiles = hasFiles || f == cfHDrop
 	}
 	c := newChange(types)
-	// Applications that clear the clipboard through OLE leave these two.
-	c.Cleared = !slices.ContainsFunc(types, func(t string) bool {
-		return t != "DataObject" && t != "Ole Private Data"
-	})
 	if c.Own || !hasText || hasFiles {
 		return c
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -124,10 +125,10 @@ func TestSeesCopies(t *testing.T) {
 		t.Errorf("got %q", ch.Text)
 	}
 	powershell(t, `Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Clipboard]::Clear()`)
-	next(t, c, "cleared", func(ch Change) bool { return ch.Cleared })
+	next(t, c, "cleared", func(ch Change) bool { return !ch.HasText && !ch.Own && ch.Err == nil })
 
 	powershell(t, `Set-Clipboard -Path $env:windir`)
-	ch = next(t, c, "files", func(ch Change) bool { return len(ch.Types) > 0 })
+	ch = next(t, c, "files", func(ch Change) bool { return slices.Contains(ch.Types, "CF_HDROP") })
 	if ch.HasText || ch.Own || ch.Err != nil {
 		t.Errorf("copied files: got %+v", ch)
 	}

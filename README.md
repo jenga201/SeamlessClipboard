@@ -17,9 +17,8 @@ The latest copy wins, on every computer. After sleep or a network break, the com
 latest copy.
 
 - **Nothing is filtered.** Passwords are shared like all other text.
-- **If a program clears the clipboard**, as password managers do, the others are cleared too. This works on Windows
-  and X11. On Wayland, a program cannot see the difference between a clear and a closed application, so nothing is
-  cleared there.
+- **A cleared clipboard stays local.** Password managers clear the clipboard after a while. That clears it on one
+  computer only: a password stays on the clipboard of the others until the next copy.
 - **If the live computer is off**, text up to 1 MB still pastes. A paste of longer text stays empty after at most
   about 5 seconds.
 - **Images and files that you copy** stay on that computer for now.

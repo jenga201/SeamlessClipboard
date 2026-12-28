@@ -60,7 +60,7 @@ func (b *board) clear() {
 	b.mu.Lock()
 	b.text, b.read = "", nil
 	b.mu.Unlock()
-	b.changes <- clip.Change{Cleared: true}
+	b.changes <- clip.Change{}
 }
 
 func (b *board) paste() string {
@@ -249,28 +249,23 @@ func TestLatestWinsAfterReconnect(t *testing.T) {
 	all[1].expect(t, "copied while the other was off")
 }
 
-func TestClear(t *testing.T) {
+func TestClearStaysLocal(t *testing.T) {
 	all := group(t, 3)
 	startAll(t, all)
 	all[0].copy("password")
 	all[1].expect(t, "password")
 	all[2].expect(t, "password")
+	all[0].clear()
 	all[1].clear()
-	for _, c := range all {
-		c.expect(t, "")
-	}
-}
-
-func TestImageStaysLocal(t *testing.T) {
-	all := group(t, 2)
-	startAll(t, all)
-	all[0].copy("text")
-	all[1].expect(t, "text")
-	// An image is not shared yet. Clearing it must not clear the others.
-	all[1].changes <- clip.Change{Types: []string{"image/png"}}
-	all[1].clear()
+	all[1].copy("") // some applications clear with an empty text
 	time.Sleep(200 * time.Millisecond)
-	all[0].expect(t, "text")
+	all[0].expect(t, "")
+	all[1].expect(t, "")
+	all[2].expect(t, "password")
+
+	// The same copy again reaches the computer that was cleared.
+	all[0].copy("password")
+	all[1].expect(t, "password")
 }
 
 func TestNewer(t *testing.T) {

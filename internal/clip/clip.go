@@ -27,7 +27,6 @@ type Change struct {
 	Types   []string // offered formats
 	Text    string   // plain text, with \n line ends
 	HasText bool     // Text was read; false for images and files
-	Cleared bool     // the clipboard was cleared on purpose
 	Own     bool     // this program set the content
 	Err     error    // the text could not be read
 }

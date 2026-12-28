@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"time"
 
@@ -29,8 +28,6 @@ type x11 struct {
 	calls   chan func() // work for the event loop
 	done    chan struct{}
 	err     error // set before changes is closed
-
-	wayland bool // this is Xwayland
 
 	atoms map[string]xproto.Atom
 	names map[xproto.Atom]string
@@ -77,7 +74,6 @@ func openX11() (Clipboard, error) {
 		changes: make(chan Change, 16),
 		calls:   make(chan func()),
 		done:    make(chan struct{}),
-		wayland: os.Getenv("WAYLAND_DISPLAY") != "",
 		atoms:   map[string]xproto.Atom{},
 		names:   map[xproto.Atom]string{},
 		sending: map[target]*outgoing{},
@@ -266,10 +262,7 @@ func (x *x11) changed(ev xfixes.SelectionNotifyEvent) {
 			return
 		}
 		x.read = nil
-		// When an application closes, its content is lost but not cleared. On
-		// Wayland the desktop owns the clipboard for all its applications, so
-		// there the two look the same.
-		x.changes <- Change{Cleared: !x.wayland && ev.Subtype == xfixes.SelectionEventSetSelectionOwner}
+		x.changes <- Change{} // cleared, or the application closed
 	default:
 		x.read = nil
 		x.reading = &incoming{time: ev.SelectionTimestamp}

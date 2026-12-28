@@ -40,10 +40,9 @@ var (
 
 // item is one copy. Items are not changed, except for the fields that say so.
 type item struct {
-	origin  string // fingerprint of the computer where it was copied
-	time    int64  // when, in nanoseconds
-	size    int
-	cleared bool // the clipboard was cleared
+	origin string // fingerprint of the computer where it was copied
+	time   int64  // when, in nanoseconds
+	size   int
 
 	text  string // changes once, when it is fetched
 	have  bool   // text is here
@@ -157,7 +156,7 @@ func (n *Node) changed(c clip.Change) {
 	case c.Own:
 		// Our offer can come just after a local copy and hide it. The local
 		// copy is newer, so put it back.
-		if n.live != nil && n.live.origin == n.self && !n.live.cleared && !n.offered {
+		if n.live != nil && n.live.origin == n.self && !n.offered {
 			n.offer()
 		}
 		return
@@ -165,17 +164,14 @@ func (n *Node) changed(c clip.Change) {
 		n.log.Warn("cannot read the copied text", "error", c.Err)
 		n.onBoard, n.withdrawn = false, false
 		return
-	case c.Cleared || c.HasText && c.Text == "":
-		// Password managers do this. Clear only what we shared.
-		if n.live == nil || !n.onBoard || n.live.cleared {
-			return
-		}
-		it.cleared = true
-	case !c.HasText: // an image, files, or the application closed
+	case c.Text == "":
+		// An image, files, or an empty clipboard. A clear stays on this
+		// computer: someone can still use the content on another one.
 		n.onBoard, n.withdrawn = false, false
 		return
-	case n.live != nil && n.live.have && !n.live.cleared && n.live.text == c.Text:
-		// The same text again, for example from a clipboard history tool.
+	case n.live != nil && n.live.origin != n.self && n.live.have && n.live.text == c.Text:
+		// Text from another computer again, from a clipboard history tool.
+		// Sharing it could go back and forth without end.
 		n.onBoard, n.withdrawn = true, false
 		return
 	}
@@ -184,8 +180,8 @@ func (n *Node) changed(c clip.Change) {
 		it.time = n.live.time + 1
 	}
 	n.setLive(it)
-	n.onBoard = !it.cleared
-	n.log.Info("copied here", "bytes", it.size, "cleared", it.cleared)
+	n.onBoard = true
+	n.log.Info("copied here", "bytes", it.size)
 	for _, conn := range n.conns {
 		conn.Send(n.announcement())
 	}
@@ -198,7 +194,7 @@ func (n *Node) setLive(it *item) {
 
 func (n *Node) announcement() link.Message {
 	it := n.live
-	m := link.Message{Type: msgAnnounce, Origin: it.origin, Time: it.time, Size: it.size, Cleared: it.cleared}
+	m := link.Message{Type: msgAnnounce, Origin: it.origin, Time: it.time, Size: it.size}
 	if it.have && it.size <= n.inline {
 		m.Body = []byte(it.text)
 	}
@@ -281,24 +277,16 @@ func send(c *link.Conn, id uint64, text string) {
 
 // announced handles a copy on another computer.
 func (n *Node) announced(c *link.Conn, m link.Message) {
-	it := &item{origin: m.Origin, time: m.Time, size: m.Size, cleared: m.Cleared}
+	it := &item{origin: m.Origin, time: m.Time, size: m.Size}
 	if len(m.Body) == m.Size {
 		it.text, it.have = string(m.Body), true
 	}
 	if m.Size < 0 || !it.newer(n.live) {
 		return
 	}
-	wasOnBoard := n.onBoard
 	n.setLive(it)
-	n.log.Info("copied on another computer", "from", c.Peer.Name, "bytes", it.size, "cleared", it.cleared, "fetched", it.have)
-	if !it.cleared {
-		n.offer()
-		return
-	}
-	n.onBoard = false
-	if wasOnBoard {
-		n.schedule(job{clear: true})
-	}
+	n.log.Info("copied on another computer", "from", c.Peer.Name, "bytes", it.size, "fetched", it.have)
+	n.offer()
 }
 
 // offer puts the live content on the clipboard of this computer.
@@ -363,10 +351,9 @@ func (n *Node) endFetch(it *item, err error) {
 }
 
 // job is a change to the clipboard of this computer: an offer if read is set,
-// else take our offer off. With clear, also remove what others copied.
+// else take our offer off.
 type job struct {
-	read  clip.ReadFunc
-	clear bool
+	read clip.ReadFunc
 }
 
 // schedule gives the worker a job. A waiting job that is not needed any more
@@ -405,12 +392,6 @@ func (n *Node) work() {
 func (n *Node) apply(j job) error {
 	if j.read != nil {
 		return n.board.Offer(j.read)
-	}
-	if j.clear {
-		// Withdraw removes only our own content, so replace it first.
-		if err := n.board.Offer(func() (string, error) { return "", nil }); err != nil {
-			return err
-		}
 	}
 	return n.board.Withdraw()
 }

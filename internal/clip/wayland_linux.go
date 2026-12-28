@@ -230,8 +230,7 @@ func (w *wayland) handle(obj uint32, op uint16, args *message) error {
 			offer := args.uint()
 			switch {
 			case offer == 0:
-				// Cleared, or the application closed. Wayland does not tell
-				// which, so this is not reported as cleared.
+				// Cleared, or the application closed.
 				if !w.skip {
 					w.changes <- Change{}
 				}
