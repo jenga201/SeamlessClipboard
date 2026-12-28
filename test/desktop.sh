@@ -65,14 +65,17 @@ failed=0
 check() { if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1: want '$3', got '$2'"; failed=1; fi; }
 
 clipprobe watch >/tmp/watch 2>&1 &
+watch=$!
 sleep 1
 sed -n 's/^backend/      backend/p' /tmp/watch
 other_copy 'twelve bytes'
 sleep 1
 check "sees a copy from an application" "$(grep -c 'changed, 12 bytes' /tmp/watch)" 1
+check "local copy and paste is not disturbed" "$(other_paste)" 'twelve bytes'
 
 # The text comes one second late, as if another computer had to send it.
 clipprobe -delay 1s set 'from clipprobe' >/tmp/set 2>&1 &
+set=$!
 sleep 3
 asked() { grep -c 'asked for the text' /tmp/set; }
 echo "      requests for the text before any paste: $(asked)"
@@ -84,6 +87,17 @@ check "recognises its own content" "$(grep -c 'own content' /tmp/watch)" 1
 other_copy 'a later copy, 24 bytes..'
 sleep 1
 check "sees a copy that replaces our text" "$(grep -c 'changed, 24 bytes' /tmp/set)" 1
+
+# A crash while our text is on the clipboard.
+clipprobe set 'before the crash' >/dev/null 2>&1 &
+crash=$!
+sleep 2
+kill -9 $crash $watch $set
+sleep 1
+echo "      paste after a crash gives: '$(other_paste 2>/dev/null)'"
+other_copy 'after the crash'
+sleep 1
+check "local copy and paste works after a crash" "$(other_paste)" 'after the crash'
 
 if [ $failed = 1 ]; then echo "--- watch"; cat /tmp/watch; echo "--- set"; cat /tmp/set; echo "--- desktop"; grep -v "^$" "$log" | head -40; fi
 exit $failed

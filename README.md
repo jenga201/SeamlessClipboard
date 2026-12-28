@@ -44,3 +44,9 @@ content as soon as it is offered, without a paste:
 
 - **GNOME** keeps a copy of text up to 4 MB, or else of an image up to 200 MB.
 - **KDE's clipboard history** (Klipper) reads text. It ignores images by default.
+
+## Local copy and paste
+
+The tests also check that copy and paste between local applications works while `clipprobe` runs, and after it
+crashes. If it crashes while its own text is on the clipboard, GNOME keeps that text. On the other desktops the
+clipboard is empty until the next copy.
