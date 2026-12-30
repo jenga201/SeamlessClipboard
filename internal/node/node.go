@@ -29,6 +29,8 @@ const (
 	chunkSize    = 64 << 10
 	stallTimeout = 5 * time.Second // a fetch without data for this long fails
 	offerRetries = 5
+	stopTimeout  = 30 * time.Second // for transfers that run when the node must stop
+	stopLinger   = time.Second      // for the last data of a transfer to go out
 )
 
 var (
@@ -90,6 +92,19 @@ type Node struct {
 	withdrawn bool             // the live content was taken off, because it cannot be fetched
 	conns     map[string]*link.Conn
 	lastFetch uint64
+	sending   int       // running answers to other computers
+	busy      time.Time // when the last transfer ended
+}
+
+// State is what the next process needs to go on without a new copy. It has the
+// clipboard content, so it must not be written to a file.
+type State struct {
+	Origin  string `json:"origin"`
+	Time    int64  `json:"time"`
+	Size    int    `json:"size"`
+	Have    bool   `json:"have"` // Text is set
+	Text    string `json:"text"`
+	Offered bool   `json:"offered"` // the clipboard has it from us, or should have it
 }
 
 // New makes a node. Text up to inline bytes goes along with the announcement.
@@ -101,6 +116,26 @@ func New(self string, inline int, board clip.Clipboard, log *slog.Logger) *Node 
 		jobs:    make(chan job, 1),
 		conns:   map[string]*link.Conn{},
 		fetches: map[uint64]*item{},
+	}
+}
+
+// State gives the state after Run. It is nil if nothing was copied.
+func (n *Node) State() *State {
+	it := n.live
+	if it == nil {
+		return nil
+	}
+	return &State{
+		Origin: it.origin, Time: it.time, Size: it.size, Have: it.have, Text: it.text,
+		Offered: n.withdrawn || n.offered && n.onBoard,
+	}
+}
+
+// Resume goes on from the state of an earlier process. Call it before Run.
+func (n *Node) Resume(s *State) {
+	n.setLive(&item{origin: s.Origin, time: s.Time, size: s.Size, have: s.Have, text: s.Text})
+	if s.Offered {
+		n.offer()
 	}
 }
 
@@ -122,15 +157,23 @@ func (n *Node) do(f func()) error {
 	}
 }
 
-// Run works until ctx ends or the clipboard is lost.
+// Run works until ctx ends or the clipboard is lost. Running transfers can
+// finish first, so the link must live longer than ctx.
 func (n *Node) Run(ctx context.Context) error {
 	defer close(n.done)
 	go n.work()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	stop := ctx.Done()
+	var deadline <-chan time.Time
 	for {
+		if stop == nil && n.sending == 0 && len(n.fetches) == 0 && time.Since(n.busy) > stopLinger {
+			return nil
+		}
 		select {
-		case <-ctx.Done():
+		case <-stop:
+			stop, deadline = nil, time.After(stopTimeout)
+		case <-deadline:
 			return nil
 		case c, ok := <-n.board.Changes():
 			if !ok {
@@ -241,7 +284,11 @@ func (n *Node) message(c *link.Conn, m link.Message) {
 			return
 		}
 		n.log.Info("sending the text", "to", c.Peer.Name, "bytes", it.size)
-		go send(c, m.ID, it.text)
+		n.sending++
+		go func() {
+			send(c, m.ID, it.text)
+			n.do(func() { n.sending--; n.busy = time.Now() })
+		}()
 	case msgData, msgEnd:
 		it := n.fetches[m.ID]
 		if it == nil {
@@ -338,6 +385,7 @@ func (n *Node) endFetch(it *item, err error) {
 	for _, ch := range it.fetch.waiting {
 		ch <- result{it.text, err}
 	}
+	n.busy = time.Now()
 	delete(n.fetches, it.fetch.id)
 	it.fetch = nil
 	if err == nil {

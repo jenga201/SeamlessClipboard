@@ -3,12 +3,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -24,8 +26,12 @@ import (
 
 const usage = `Usage: seamless-clipboard [flags] <command>
 
-  init   make a key and a config file, and print the fingerprint
-  run    share the clipboard
+  install     install for this user, start now and at each login
+  uninstall   remove the program, but keep the key and the config file
+  init        make a key and a config file, and print the fingerprint
+  run         share the clipboard until Ctrl+C
+  start       share the clipboard in the background, and update (login does this)
+  version     print the version
 
 Flags:
 `
@@ -35,6 +41,7 @@ const defaultInline = 1 << 20
 type config struct {
 	Listen      string `json:"listen"`
 	InlineLimit *int   `json:"inline_limit"`
+	AutoUpdate  *bool  `json:"auto_update,omitempty"` // read by autoUpdate
 	Peers       []peer `json:"peers"`
 }
 
@@ -44,9 +51,15 @@ type peer struct {
 	Fingerprint string `json:"fingerprint"`
 }
 
-func main() {
+func defaultDir() string {
 	base, _ := os.UserConfigDir()
-	dir := flag.String("dir", filepath.Join(base, "seamless-clipboard"), "folder with the key and the config file")
+	return filepath.Join(base, "seamless-clipboard")
+}
+
+func main() {
+	attachConsole()
+	dir := flag.String("dir", defaultDir(), "folder with the key and the config file")
+	supervised := flag.Bool("supervised", false, "for start: end when the input closes")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
 		flag.PrintDefaults()
@@ -58,10 +71,18 @@ func main() {
 	}
 	var err error
 	switch flag.Arg(0) {
+	case "install":
+		err = install(*dir)
+	case "uninstall":
+		err = uninstall(*dir)
 	case "init":
 		err = initialize(*dir)
 	case "run":
-		err = run(*dir)
+		err = run(*dir, *supervised)
+	case "start":
+		err = start(*dir)
+	case "version":
+		fmt.Println(version)
 	default:
 		flag.Usage()
 		os.Exit(2)
@@ -137,7 +158,26 @@ func loadConfig(path string) (*config, error) {
 	return c, nil
 }
 
-func run(dir string) error {
+// run shares the clipboard. If supervised, its input and output are for the
+// keeper package.
+func run(dir string, supervised bool) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop) // a second Ctrl+C ends at once
+	var state *node.State
+	if supervised {
+		in := bufio.NewReader(os.Stdin)
+		line, err := in.ReadBytes('\n')
+		if err != nil {
+			return nil // it must end already
+		}
+		json.Unmarshal(line, &state) // no state is fine
+		go func() {
+			io.Copy(io.Discard, in)
+			stop()
+		}()
+	}
+
 	id, err := link.LoadIdentity(keyPath(dir))
 	if err != nil {
 		return fmt.Errorf("%w (run \"seamless-clipboard init\" first)", err)
@@ -146,14 +186,23 @@ func run(dir string) error {
 	if err != nil {
 		return err
 	}
+	// The one before can still finish a transfer.
+	unlock, err := lock(runLock(dir), stopTimeout)
+	if err != nil {
+		return fmt.Errorf("seamless-clipboard runs already: %w", err)
+	}
+	defer unlock()
 	board, err := clip.Open("auto")
 	if err != nil {
 		return err
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	log.Info("clipboard ready", "backend", board.Name())
+	log.Info("clipboard ready", "version", version, "backend", board.Name())
 
 	n := node.New(id.Fingerprint, *c.InlineLimit, board, log)
+	if state != nil {
+		n.Resume(state)
+	}
 	var peers []link.Peer
 	for _, p := range c.Peers {
 		peers = append(peers, link.Peer(p))
@@ -162,8 +211,14 @@ func run(dir string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", configPath(dir), err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go l.Run(ctx)
-	return n.Run(ctx)
+	linkCtx, stopLink := context.WithCancel(context.Background())
+	defer stopLink()
+	go l.Run(linkCtx)
+	if err := n.Run(ctx); err != nil {
+		return err
+	}
+	if s := n.State(); supervised && s != nil {
+		return json.NewEncoder(os.Stdout).Encode(s)
+	}
+	return nil
 }

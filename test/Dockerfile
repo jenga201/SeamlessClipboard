@@ -15,6 +15,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 # KWin asks for a capability that containers do not have. It runs without it.
 RUN setcap -r /usr/bin/kwin_wayland \
  && useradd -m tester && install -d -o tester -m 700 /run/tester && install -d /run/dbus
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /usr/local/bin/
 COPY test/*.sh /test/
 ENV XDG_RUNTIME_DIR=/run/tester

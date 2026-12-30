@@ -88,6 +88,9 @@ type computer struct {
 	addr string
 	peer []link.Peer
 	stop func()
+
+	node   *Node
+	resume *State
 }
 
 // group makes computers that all know each other. They are not started yet.
@@ -128,14 +131,18 @@ func (c *computer) start(t *testing.T) {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	n := New(c.id.Fingerprint, inline, c.board, log)
+	if c.node = n; c.resume != nil {
+		n.Resume(c.resume)
+	}
 	l, err := link.New(c.id, c.addr, c.peer, n.Handler(), log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	linkCtx, cancelLink := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
-	wg.Go(func() { l.Run(ctx) })
-	wg.Go(func() { n.Run(ctx) })
+	wg.Go(func() { l.Run(linkCtx) })
+	wg.Go(func() { n.Run(ctx); cancelLink() })
 	c.stop = func() { cancel(); wg.Wait() }
 	t.Cleanup(c.stop)
 }
@@ -247,6 +254,70 @@ func TestLatestWinsAfterReconnect(t *testing.T) {
 	all[0].copy("copied while the other was off")
 	all[1].start(t)
 	all[1].expect(t, "copied while the other was off")
+}
+
+// restart replaces the program, as an update does.
+func (c *computer) restart(t *testing.T) {
+	c.stop()
+	c.resume = c.node.State()
+	c.start(t)
+}
+
+func TestRestartKeepsContent(t *testing.T) {
+	all := group(t, 2)
+	startAll(t, all)
+	large := strings.Repeat("r", 10*inline)
+	all[0].copy(large)
+	time.Sleep(200 * time.Millisecond)
+
+	// The computer with the content still has it for the others.
+	before := all[0].count()
+	all[0].restart(t)
+	all[1].expect(t, large)
+	if all[0].count() != before {
+		t.Error("the restart replaced the local clipboard")
+	}
+
+	// A computer that only offers it goes on to offer it.
+	all[1].restart(t)
+	all[1].expect(t, large)
+
+	// Something that is not shared, such as an image, stays on the clipboard.
+	all[1].clear()
+	time.Sleep(100 * time.Millisecond)
+	before = all[1].count()
+	all[1].restart(t)
+	time.Sleep(4 * time.Second) // longer than a reconnect
+	if all[1].count() != before {
+		t.Error("the restart replaced content that is not shared")
+	}
+}
+
+func TestStopWaitsForTransfer(t *testing.T) {
+	all := group(t, 2)
+	startAll(t, all)
+	large := strings.Repeat("0123456789", 5<<20)
+	before := all[1].count()
+	all[0].copy(large)
+	for all[1].count() == before {
+		time.Sleep(10 * time.Millisecond)
+	}
+	done := make(chan string)
+	go func() { done <- all[1].paste() }()
+	for all[0].sending() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	all[0].stop()
+	if got := <-done; got != large {
+		t.Errorf("pasted %d bytes, want %d", len(got), len(large))
+	}
+}
+
+// sending counts the running answers.
+func (c *computer) sending() int {
+	count := make(chan int, 1)
+	c.node.do(func() { count <- c.node.sending })
+	return <-count
 }
 
 func TestClearStaysLocal(t *testing.T) {

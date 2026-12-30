@@ -4,7 +4,6 @@ Copy on one computer, paste on another, with nothing to click. For two or more c
 one local network. No server, no account, no cloud.
 
 **Status:** early. Plain text of any size works. Images, formatted text, files and folders are planned, not built.
-There are no packages and no automatic start yet.
 
 ## How it works
 
@@ -23,20 +22,28 @@ latest copy.
   about 5 seconds.
 - **Images and files that you copy** stay on that computer for now.
 
-## Set up
+## Install
 
-Build it with Docker. This makes the programs for Linux and Windows in `bin/`:
+For x86-64 computers. It installs for your user only and needs no administrator. It starts now and at each login.
+
+**Windows**, in PowerShell:
 
 ```
-docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -e CGO_ENABLED=0 -v "$PWD":/src -w /src golang:1.27-alpine \
-    sh -c 'go build -trimpath -o bin/ ./cmd/... && GOOS=windows go build -trimpath -o bin/ ./cmd/...'
+irm https://github.com/jenga201/SeamlessClipboard/releases/latest/download/install.ps1 | iex
 ```
 
-On each computer:
+**Linux**, in a terminal on the desktop:
 
-1. Run `seamless-clipboard init`. It makes a key, and prints the path of the config file and the fingerprint.
-2. Add all other computers to the config file, with their fingerprints.
-3. Run `seamless-clipboard run`.
+```
+curl -fsSL https://github.com/jenga201/SeamlessClipboard/releases/latest/download/install.sh | sh
+```
+
+Then, on each computer:
+
+1. The command prints the path of the config file and the fingerprint of the computer.
+2. Add all other computers to the config file, with their fingerprints. The program sees the change by itself.
+3. If Windows asks whether the program can use the network, allow it for private networks. It asks only on a computer
+   that listens.
 
 ```json
 {
@@ -53,8 +60,45 @@ On each computer:
 | `listen` | Address of this computer. Leave it empty if this computer only connects to others, for example behind a closed firewall |
 | `inline_limit` | Text up to this many bytes goes to all computers at once. At most 16 MB |
 | `address` | Address of the other computer. Leave it empty if only the other computer can connect |
+| `auto_update` | `false` turns automatic updates off |
 
 Turn off other tools that share the clipboard, such as the clipboard plugin of KDE Connect.
+
+| | Windows | Linux |
+|---|---|---|
+| Program | `%LOCALAPPDATA%\SeamlessClipboard` | `~/.local/bin/seamless-clipboard` |
+| Log, at most 2 MB | the same folder, `log.txt` | `~/.local/state/seamless-clipboard/log.txt` |
+| Start at login | registry, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/.config/autostart` |
+| Config and key | `%APPDATA%\seamless-clipboard` | `~/.config/seamless-clipboard` |
+
+Sway and other window managers without autostart: run `seamless-clipboard start` from their config.
+
+**Uninstall:** run `seamless-clipboard uninstall`, with the full path of the program. The key and the config stay.
+
+## Updates
+
+The program asks GitHub for a new version at each start and once a day.
+
+- Each release is signed. The program refuses a file without the right signature, and any version that is not newer.
+- It waits for running transfers, at most 30 seconds, and then starts the new version. That takes about a second. The
+  clipboard goes on as before.
+- If the new version ends in its first minute, the old version comes back. The broken one is not tried again.
+
+This is the only contact with the internet. GitHub sees the address of your network, as for every download. The
+first installation is not checked with the signature: it trusts GitHub.
+
+## Build it yourself
+
+This makes the programs for Linux and Windows in `bin/`. They have no version and do not update themselves.
+
+```
+docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -e CGO_ENABLED=0 -v "$PWD":/src -w /src golang:1.27-alpine \
+    sh -c 'go build -trimpath -o bin/ ./cmd/... && GOOS=windows go build -trimpath -o bin/ ./cmd/...'
+```
+
+A fork that wants its own updates needs its own signing key, and its own address in `scripts/build.sh`,
+`scripts/release.sh` and `cmd/seamless-clipboard/start.go`. `go run ./cmd/release -key <file> new-key` makes the key.
+Keep it off GitHub, and keep a backup: without it, every computer needs a new installation by hand.
 
 ## Network traffic
 
@@ -121,6 +165,7 @@ While an application waits for long text from another computer, it can look froz
 | `go test -race ./...` | Which copy wins, echo loops, reconnect, refused computers |
 | `test/run.sh` | The clipboard on each Linux desktop, on Ubuntu 24.04 and 26.04, in Docker |
 | `test/group.sh` | Three computers in Docker: X11, KDE and GNOME |
+| `test/install.sh` | Installation, start after a crash, update, and the way back from a broken version |
 | `GOOS=windows go test -c ./internal/clip` | Makes a program that tests the clipboard on Windows. It uses a clipboard of its own, not yours |
 
 On GNOME, the tests copy and paste through the shell, not through an application window.
