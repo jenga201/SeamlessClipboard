@@ -78,7 +78,7 @@ func start(dir string) error {
 		Healthy:     time.Minute,
 		FirstCheck:  10 * time.Second,
 		CheckEvery:  24 * time.Hour,
-		RetryUpdate: time.Hour,
+		RetryUpdate: 10 * time.Minute, // the network can come up after the login
 		MaxWait:     5 * time.Minute,
 		StopWait:    stopTimeout,
 	}
