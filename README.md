@@ -3,24 +3,34 @@
 Copy on one computer, paste on another, with nothing to click. For two or more computers with Windows or Linux, on
 one local network. No server, no account, no cloud.
 
-**Status:** early. Plain text of any size works. Images, formatted text, files and folders are planned, not built.
+**Status:** early. Text, formatted text and images of any size work. Files and folders are planned, not built.
 
 ## How it works
 
-1. You copy. The program tells all your other computers: "I am the live one", with the size of the text. Text up to
-   1 MB goes along at once.
+1. You copy. The program tells all your other computers: "I am the live one", with the formats and their sizes. Content
+   up to 1 MB goes along at once.
 2. Each computer puts that content on its own clipboard.
-3. You paste. Longer text comes from the live computer at that moment.
+3. You paste. Longer content comes from the live computer at that moment, and only in the format that the application
+   asks for.
 
 The latest copy wins, on every computer. After sleep or a network break, the computers connect again and agree on the
 latest copy.
 
-- **Nothing is filtered.** Passwords are shared like all other text.
+- **Nothing is filtered.** Passwords are shared like all other content.
 - **A cleared clipboard stays local.** Password managers clear the clipboard after a while. That clears it on one
   computer only: a password stays on the clipboard of the others until the next copy.
-- **If the live computer is off**, text up to 1 MB still pastes. A paste of longer text stays empty after at most
+- **If the live computer is off**, content up to 1 MB still pastes. A paste of longer content stays empty after at most
   about 5 seconds.
-- **Images and files that you copy** stay on that computer for now.
+- **Files that you copy** stay on that computer for now, also image files that you copy in a file manager.
+
+| Format | Between computers | Linux | Windows |
+|---|---|---|---|
+| Plain text | UTF-8 | all usual types | `CF_UNICODETEXT` |
+| Formatted text | HTML and RTF | `text/html`, `text/rtf` | `HTML Format`, `Rich Text Format` |
+| Image | PNG, no quality loss | `image/png`. An application that only has JPEG, BMP or GIF: changed to PNG | `PNG` and bitmaps |
+
+Formats that only one application understands stay on that computer. An old Windows application that has no transparency
+gets the image on white.
 
 ## Install
 
@@ -58,7 +68,7 @@ Then, on each computer:
 | Setting | Meaning |
 |---|---|
 | `listen` | Address of this computer. Leave it empty if this computer only connects to others, for example behind a closed firewall |
-| `inline_limit` | Text up to this many bytes goes to all computers at once. At most 16 MB |
+| `inline_limit` | Content up to this many bytes goes to all computers at once, the smallest formats first. At most 16 MB |
 | `address` | Address of the other computer. Leave it empty if only the other computer can connect |
 | `auto_update` | `false` turns automatic updates off |
 
@@ -80,6 +90,7 @@ Sway and other window managers without autostart: run `seamless-clipboard start`
 The program asks GitHub for a new version at each start and once a day.
 
 - Each release is signed. The program refuses a file without the right signature, and any version that is not newer.
+- It counts the day by the clock, so a computer that slept asks soon after it wakes up.
 - It waits for running transfers, at most 30 seconds, and then starts the new version. That takes about a second. The
   clipboard goes on as before.
 - If the new version ends in its first minute, the old version comes back. The broken one is not tried again.
@@ -102,7 +113,7 @@ Keep it off GitHub, and keep a backup: without it, every computer needs a new in
 
 ## Network traffic
 
-The program sends short text to all computers. It sends longer content only to a computer where something asks for
+The program sends short content to all computers. It sends longer content only to a computer where something asks for
 it. That is normally a paste, but some desktops ask as soon as there is new content, because they keep a copy for
 the time after an application closes, or for a clipboard history. The program cannot tell this from a paste.
 
@@ -110,10 +121,10 @@ the time after an application closes, or for a clipboard history. The program ca
 |---|---|---|
 | GNOME | Text of any size. It keeps at most 4 MB, but this program gets the whole text for it | Tested, 20 MB on GNOME 50 |
 | Cinnamon | Text | Tested on Cinnamon 6.4 with X11, up to 50 MB |
-| GNOME | One image, if there is no text. It keeps at most 200 MB | Expected, from the source code of GNOME |
+| GNOME | One image, if there is no text. It keeps at most 200 MB | Tested, 25 MB on GNOME 50. The limit is from its source code. The transfer stops when GNOME stops |
 | KDE clipboard history (Klipper) | Text | Tested on Plasma 5.27, with short text |
 | KDE clipboard history (Klipper) | Images: no, unless you change its settings | Expected, from its source code |
-| Windows clipboard history (Win+V) | Not known yet | Not tested |
+| Windows clipboard history (Win+V) | Content over `inline_limit` is marked so that the history leaves it out | The mark is tested, the history itself is not |
 | Sway, KDE without the history, and X11 without a desktop | Nothing | Tested |
 
 **Worst case:** the size of the content, times the number of other computers. Examples for one Windows computer and
@@ -124,10 +135,10 @@ three GNOME computers, when you copy on Windows:
 | A sentence | Less than 1 KB to each computer |
 | 1 MB of text | 3 MB |
 | 20 MB of text | 60 MB |
-| A 200 MB image inside an application (not built yet) | 600 MB |
+| A 200 MB image inside an application | 600 MB |
 | A 200 MB file, or 100 GB of files (not built yet) | Only names and sizes. The content goes to the computer where you paste |
 
-Each text is fetched once for each computer, also if you paste it several times.
+Each format is fetched once for each computer, also if you paste it several times.
 
 ## Security
 
@@ -141,10 +152,14 @@ Each text is fetched once for each computer, also if you paste it several times.
 ## Local copy and paste
 
 The program works next to the clipboard of the system and its history tools. Copy and paste between local
-applications keeps working while it runs, and after it crashes. If it crashes while shared text is on the clipboard,
-GNOME keeps that text. On the other Linux desktops the clipboard is empty until the next copy.
+applications keeps working while it runs, and after it crashes. If it crashes while shared content is on the clipboard,
+GNOME keeps text. On the other Linux desktops the clipboard is empty until the next copy.
 
-While an application waits for long text from another computer, it can look frozen.
+While an application waits for long content from another computer, it can look frozen.
+
+A large image takes time to change to PNG when you copy it, on Windows and for JPEG or BMP on Linux. Measured with
+noise, the worst case: half a second for a 4K image of 25 MB, 5 seconds for 100 megapixels. The paste of that 4K image
+from Linux to Windows took 0.1 seconds, on a virtual network inside one computer.
 
 ## Desktops
 
@@ -164,7 +179,7 @@ While an application waits for long text from another computer, it can look froz
 |---|---|
 | `go test -race ./...` | Which copy wins, echo loops, reconnect, refused computers |
 | `test/run.sh` | The clipboard on each Linux desktop, on Ubuntu 24.04 and 26.04, in Docker |
-| `test/group.sh` | Three computers in Docker: X11, KDE and GNOME |
+| `test/group.sh` | Four computers in Docker: X11, KDE and GNOME, and one with version 0.1.1 |
 | `test/install.sh` | Installation, start after a crash, update, and the way back from a broken version |
 | `GOOS=windows go test -c ./internal/clip` | Makes a program that tests the clipboard on Windows. It uses a clipboard of its own, not yours |
 

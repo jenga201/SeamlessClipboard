@@ -30,8 +30,17 @@ type Message struct {
 	Origin string `json:"origin,omitempty"`
 	Time   int64  `json:"time,omitempty"`
 	Size   int    `json:"size,omitempty"`
+	Format string `json:"format,omitempty"`
+	Parts  []Part `json:"parts,omitempty"`
 	Error  string `json:"error,omitempty"`
 	Body   []byte `json:"-"`
+}
+
+// Part describes content in one format.
+type Part struct {
+	Format string `json:"format"`
+	Size   int    `json:"size"`
+	Here   bool   `json:"here,omitempty"` // the body has it; all these follow each other
 }
 
 // Conn is a connection to a trusted computer.

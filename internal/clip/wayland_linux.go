@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -63,8 +64,8 @@ type wayland struct {
 	mu      sync.Mutex // guards everything below, and writes to conn
 	nextID  uint32
 	manager uint32
-	sources map[uint32]ReadFunc // content per live source
-	current uint32              // the source on the clipboard, or 0
+	sources map[uint32]Offer // content per live source
+	current uint32           // the source on the clipboard, or 0
 }
 
 func openWayland() (Clipboard, error) {
@@ -84,7 +85,7 @@ func openWayland() (Clipboard, error) {
 		changes: make(chan Change, 16),
 		offers:  map[uint32][]string{},
 		nextID:  registryID + 1,
-		sources: map[uint32]ReadFunc{},
+		sources: map[uint32]Offer{},
 	}
 	if err := w.setup(); err != nil {
 		conn.Close()
@@ -174,14 +175,18 @@ func (w *wayland) bind(g global, id uint32) {
 	w.send(registryID, registryBind, nil, g.name, g.iface, uint32(1), id)
 }
 
-func (w *wayland) Offer(read ReadFunc) error {
+func (w *wayland) Offer(o Offer) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	source := w.newID()
-	w.sources[source] = read
+	w.sources[source] = o
 	w.current = source
 	w.send(w.manager, managerCreateSource, nil, source)
-	for _, t := range append([]string{Marker, "STRING", "TEXT"}, textTypes...) {
+	types := append(offerTypes(o.Formats), Marker)
+	if slices.Contains(o.Formats, Text) {
+		types = append(types, "STRING", "TEXT")
+	}
+	for _, t := range types {
 		w.send(source, sourceOffer, nil, t)
 	}
 	return w.send(w.device, deviceSetSelection, nil, source)
@@ -254,10 +259,10 @@ func (w *wayland) handle(obj uint32, op uint16, args *message) error {
 		}
 		return nil
 	}
-	if read, ok := w.sources[obj]; ok {
+	if o, ok := w.sources[obj]; ok {
 		switch op {
 		case sourceSend:
-			args.string() // every offered format has the same content
+			typ := args.string()
 			fd, err := w.takeFD()
 			if err != nil {
 				return err
@@ -265,10 +270,9 @@ func (w *wayland) handle(obj uint32, op uint16, args *message) error {
 			go func() {
 				f := os.NewFile(uintptr(fd), "paste")
 				defer f.Close()
-				// On an error the application gets an empty paste. The protocol
-				// has no way to report a failure.
-				if text, err := read(); err == nil {
-					io.WriteString(f, text)
+				// The protocol has no way to report an error.
+				if typ != Marker {
+					o.Read(formatOf(typ), f)
 				}
 			}()
 		case sourceCancelled: // something else was copied
@@ -282,37 +286,33 @@ func (w *wayland) handle(obj uint32, op uint16, args *message) error {
 	return nil
 }
 
-// changed reads the text of the new clipboard content and reports it. The
-// caller holds mu.
+// changed reads the new clipboard content and reports it. The caller holds mu.
 func (w *wayland) changed(offer uint32) {
 	c := newChange(w.offers[offer])
-	t := textType(c.Types)
-	if c.Own || t == "" {
-		w.dropOffer(offer)
-		w.changes <- c
-		return
+	if !c.Own {
+		// The read loop waits here, so changes stay in order. The content is
+		// never our own, which would need the read loop to answer.
+		for _, p := range partsOf(c.Types) {
+			data, err := w.receive(offer, p.typ)
+			if err == nil {
+				data, err = p.convert(data)
+			}
+			c.add(p.format, data, err)
+		}
 	}
+	w.dropOffer(offer)
+	w.changes <- c
+}
+
+func (w *wayland) receive(offer uint32, typ string) ([]byte, error) {
 	r, wr, err := os.Pipe()
 	if err != nil {
-		w.dropOffer(offer)
-		c.Err = err
-		w.changes <- c
-		return
+		return nil, err
 	}
-	w.send(offer, offerReceive, wr, t)
+	defer r.Close()
+	w.send(offer, offerReceive, wr, typ)
 	wr.Close()
-	w.dropOffer(offer)
-
-	// The read loop waits here, so changes stay in order. The content is never
-	// our own, which would need the read loop to answer.
-	data, err := readAll(r)
-	r.Close()
-	if err != nil {
-		c.Err = err
-	} else {
-		c.Text, c.HasText = normalize(data), true
-	}
-	w.changes <- c
+	return readAll(r)
 }
 
 // readAll reads until the end, and gives up when no data comes.

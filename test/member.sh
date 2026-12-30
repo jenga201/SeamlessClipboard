@@ -1,9 +1,11 @@
 #!/bin/bash
 # One computer of the group test, in its own container.
 #   member.sh start x11|sway|kwin|gnome   start the desktop and wait
-#   member.sh share                       start seamless-clipboard
+#   member.sh share [program]             start seamless-clipboard
 #   member.sh copy <text> [times]         copy as an application
 #   member.sh paste                       paste as an application
+#   member.sh copy-file <type> <file>     copy the content of a file
+#   member.sh paste-file <type>           paste, and print the hash
 state=/tmp/member
 case $1 in
 start)
@@ -15,7 +17,12 @@ start)
     sleep infinity ;;
 share)
     . $state
-    exec seamless-clipboard run >/tmp/share.log 2>&1 ;;
+    exec "${2:-seamless-clipboard}" run >/tmp/share.log 2>&1 ;;
+copy-file | paste-file)
+    . $state
+    . /test/session.sh
+    if [ "$1" = copy-file ]; then copy_file "$2" "$3"; exit; fi
+    rm -f /tmp/pasted; paste_file "$2"; sha256sum </tmp/pasted ;;
 copy | paste)
     . $state
     . /test/session.sh

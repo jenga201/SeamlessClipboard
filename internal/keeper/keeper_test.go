@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,6 +178,25 @@ func TestUpdatesOff(t *testing.T) {
 	time.Sleep(4 * healthy)
 	stop()
 	l.expect("1.0.0 after:")
+}
+
+// Not parallel: it changes the clock of all keepers.
+func TestCheckAfterSleep(t *testing.T) {
+	var slept atomic.Int64
+	real := wallClock
+	wallClock = func() time.Time { return real().Add(time.Duration(slept.Load())) }
+	defer func() { wallClock = real }()
+	l := newLab(t)
+	l.keeper.CheckEvery, l.keeper.RetryUpdate = time.Hour, time.Hour
+	stop := l.run()
+	l.expect("1.0.0 after:")
+	time.Sleep(2 * healthy) // the first check finds nothing
+	l.publish("1.0.1", l.good("1.0.1"))
+	time.Sleep(2 * healthy)
+	l.expect("1.0.0 after:")
+	slept.Store(int64(2 * time.Hour))
+	l.expect("1.0.0 after:", "1.0.1 after:1.0.0")
+	stop()
 }
 
 func TestLogFile(t *testing.T) {

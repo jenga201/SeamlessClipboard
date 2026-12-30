@@ -18,9 +18,8 @@ import (
 // board is a clipboard in memory.
 type board struct {
 	mu      sync.Mutex
-	text    string        // what an application copied
-	read    clip.ReadFunc // what the node offers
-	reads   int
+	data    map[string][]byte // what an application copied
+	offer   *clip.Offer       // what the node offers
 	offers  int
 	changes chan clip.Change
 }
@@ -29,9 +28,9 @@ func (b *board) Name() string                { return "test" }
 func (b *board) Changes() <-chan clip.Change { return b.changes }
 func (b *board) Err() error                  { return nil }
 
-func (b *board) Offer(read clip.ReadFunc) error {
+func (b *board) Offer(o clip.Offer) error {
 	b.mu.Lock()
-	b.text, b.read = "", read
+	b.data, b.offer = nil, &o
 	b.offers++
 	b.mu.Unlock()
 	b.changes <- clip.Change{Own: true}
@@ -40,8 +39,8 @@ func (b *board) Offer(read clip.ReadFunc) error {
 
 func (b *board) Withdraw() error {
 	b.mu.Lock()
-	had := b.read != nil
-	b.read = nil
+	had := b.offer != nil
+	b.offer = nil
 	b.mu.Unlock()
 	if had {
 		b.changes <- clip.Change{Own: true}
@@ -49,31 +48,31 @@ func (b *board) Withdraw() error {
 	return nil
 }
 
-func (b *board) copy(text string) {
+func (b *board) copyAll(data map[string][]byte) {
 	b.mu.Lock()
-	b.text, b.read = text, nil
+	b.data, b.offer = data, nil
 	b.mu.Unlock()
-	b.changes <- clip.Change{Text: text, HasText: true}
+	b.changes <- clip.Change{Data: data}
 }
 
-func (b *board) clear() {
-	b.mu.Lock()
-	b.text, b.read = "", nil
-	b.mu.Unlock()
-	b.changes <- clip.Change{}
-}
+func (b *board) copy(text string) { b.copyAll(map[string][]byte{clip.Text: []byte(text)}) }
 
-func (b *board) paste() string {
+func (b *board) clear() { b.copyAll(nil) }
+
+func (b *board) paste() string { return b.pasteAs(clip.Text) }
+
+func (b *board) pasteAs(format string) string {
 	b.mu.Lock()
-	text, read := b.text, b.read
-	if read != nil {
-		b.reads++
-	}
+	data, offer := b.data[format], b.offer
 	b.mu.Unlock()
-	if read != nil {
-		text, _ = read()
+	if offer == nil {
+		return string(data)
 	}
-	return text
+	var out strings.Builder
+	if offer.Read(format, &out) != nil {
+		return ""
+	}
+	return out.String()
 }
 
 func (b *board) count() (offers int) {
@@ -162,9 +161,14 @@ func startAll(t *testing.T, all []*computer) {
 
 func (c *computer) expect(t *testing.T, want string) {
 	t.Helper()
+	c.expectAs(t, clip.Text, want)
+}
+
+func (c *computer) expectAs(t *testing.T, format, want string) {
+	t.Helper()
 	var got string
 	for range 1500 {
-		if got = c.paste(); got == want {
+		if got = c.pasteAs(format); got == want {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -293,6 +297,109 @@ func TestRestartKeepsContent(t *testing.T) {
 	}
 }
 
+func TestFormats(t *testing.T) {
+	all := group(t, 3)
+	startAll(t, all)
+	large := strings.Repeat("p", 100*inline)
+	all[0].copyAll(map[string][]byte{clip.Text: []byte("text"), clip.HTML: []byte("<b>text</b>"), clip.PNG: []byte(large)})
+	for _, c := range all[1:] {
+		c.expect(t, "text")
+		c.expectAs(t, clip.HTML, "<b>text</b>")
+		c.expectAs(t, clip.PNG, large)
+		if got := c.pasteAs(clip.RTF); got != "" {
+			t.Errorf("pasted %q in a format that was not copied", got)
+		}
+	}
+	// An image without text replaces the text.
+	all[1].copyAll(map[string][]byte{clip.PNG: []byte("small image")})
+	all[0].expectAs(t, clip.PNG, "small image")
+	all[2].expectAs(t, clip.PNG, "small image")
+	all[2].expect(t, "")
+	// A history tool takes it over. That is not a new copy.
+	before := all[0].count()
+	all[2].copyAll(map[string][]byte{clip.PNG: []byte("small image")})
+	time.Sleep(200 * time.Millisecond)
+	if all[0].count() != before {
+		t.Error("the image came back as a new copy")
+	}
+}
+
+func TestOnlyNeededFormatMoves(t *testing.T) {
+	all := group(t, 2)
+	startAll(t, all)
+	before := all[1].count()
+	all[0].copyAll(map[string][]byte{clip.Text: []byte("text"), clip.PNG: []byte(strings.Repeat("p", 10*inline))})
+	for all[1].count() == before {
+		time.Sleep(10 * time.Millisecond)
+	}
+	all[1].expect(t, "text")
+	have := make(chan [2]bool, 1)
+	all[1].node.do(func() {
+		it := all[1].node.live
+		have <- [2]bool{it.part(clip.Text).have, it.part(clip.PNG).have}
+	})
+	if got := <-have; got != [2]bool{true, false} {
+		t.Errorf("text and image are here: %v", got)
+	}
+}
+
+// fullPipe is an application that stops reading after a while.
+type fullPipe struct{ left int }
+
+func (w *fullPipe) Write(b []byte) (int, error) {
+	if w.left -= len(b); w.left < 0 {
+		return 0, io.ErrClosedPipe
+	}
+	return len(b), nil
+}
+
+func TestStopsWithApplication(t *testing.T) {
+	all := group(t, 2)
+	startAll(t, all)
+	large := strings.Repeat("0123456789", 20<<20)
+	before := all[1].count()
+	all[0].copyAll(map[string][]byte{clip.PNG: []byte(large)})
+	for all[1].count() == before {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := all[1].offer.Read(clip.PNG, &fullPipe{left: 1 << 20}); err != io.ErrClosedPipe {
+		t.Fatalf("read ended with %v", err)
+	}
+	for range 100 {
+		if all[0].sending() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if all[0].sending() != 0 {
+		t.Error("the transfer goes on")
+	}
+	have := make(chan bool, 1)
+	all[1].node.do(func() { have <- all[1].node.live.part(clip.PNG).have })
+	if <-have {
+		t.Error("the transfer was not stopped")
+	}
+	all[1].expectAs(t, clip.PNG, large) // another paste works
+}
+
+func TestReceived(t *testing.T) {
+	old := received(link.Message{Origin: "a", Time: 1, Size: 4, Body: []byte("text")})
+	if old == nil || string(old.part(clip.Text).data) != "text" {
+		t.Error("an announcement of version 0.1 was not understood")
+	}
+	late := received(link.Message{Origin: "a", Time: 1, Size: 4})
+	if late == nil || late.part(clip.Text).have {
+		t.Error("an announcement of version 0.1 without the text was not understood")
+	}
+	for _, parts := range [][]link.Part{
+		{{Format: clip.Text, Size: 5, Here: true}}, {{Format: clip.Text, Size: -1}}, {{Format: "new/format", Size: 1}}, {},
+	} {
+		if received(link.Message{Parts: parts, Body: []byte("text")}) != nil {
+			t.Errorf("%+v was accepted", parts)
+		}
+	}
+}
+
 func TestStopWaitsForTransfer(t *testing.T) {
 	all := group(t, 2)
 	startAll(t, all)
@@ -316,7 +423,7 @@ func TestStopWaitsForTransfer(t *testing.T) {
 // sending counts the running answers.
 func (c *computer) sending() int {
 	count := make(chan int, 1)
-	c.node.do(func() { count <- c.node.sending })
+	c.node.do(func() { count <- len(c.node.sends) })
 	return <-count
 }
 
@@ -328,7 +435,6 @@ func TestClearStaysLocal(t *testing.T) {
 	all[2].expect(t, "password")
 	all[0].clear()
 	all[1].clear()
-	all[1].copy("") // some applications clear with an empty text
 	time.Sleep(200 * time.Millisecond)
 	all[0].expect(t, "")
 	all[1].expect(t, "")

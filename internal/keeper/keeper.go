@@ -43,6 +43,12 @@ type Keeper struct {
 	state []byte // for the next start
 }
 
+// wallClock gives a time that also runs while the computer sleeps. Tests
+// change it.
+var wallClock = func() time.Time { return time.Now().Round(0) }
+
+var closed = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
+
 // child is a running program.
 type child struct {
 	cmd     *exec.Cmd
@@ -62,7 +68,7 @@ func (k *Keeper) Run(ctx context.Context) {
 		trialOf string // version from before the change
 		config  = k.configTime()
 		restart = time.NewTimer(0)
-		check   = time.NewTimer(k.FirstCheck)
+		check   = wallClock().Add(k.FirstCheck)
 		poll    = time.NewTicker(min(2*time.Second, k.Healthy/4))
 	)
 	defer poll.Stop()
@@ -79,6 +85,11 @@ func (k *Keeper) Run(ctx context.Context) {
 	}
 
 	for {
+		// Timers stop while a computer sleeps, but the clock does not.
+		var due <-chan struct{}
+		if now := wallClock(); !now.Before(check) || check.Sub(now) > k.CheckEvery {
+			due = closed
+		}
 		var done chan struct{}
 		if c != nil {
 			done = c.done
@@ -131,15 +142,15 @@ func (k *Keeper) Run(ctx context.Context) {
 				k.clean()
 			}
 
-		case <-check.C:
-			check.Reset(k.CheckEvery)
+		case <-due:
+			check = wallClock().Add(k.CheckEvery)
 			if trial != "" || !k.Updates() {
 				continue
 			}
 			version, file, err := k.fetch(ctx)
 			if err != nil {
 				k.Log.Warn("cannot update", "error", err)
-				check.Reset(k.RetryUpdate)
+				check = wallClock().Add(k.RetryUpdate)
 				continue
 			}
 			if file == "" {

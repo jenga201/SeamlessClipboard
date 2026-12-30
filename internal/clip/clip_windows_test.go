@@ -1,10 +1,14 @@
 package clip
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"image"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -120,16 +124,16 @@ func next(t *testing.T, c Clipboard, want string, ok func(Change) bool) Change {
 func TestSeesCopies(t *testing.T) {
 	c := open(t)
 	powershell(t, `Set-Clipboard "two`+"`r`n"+`lines é 😀"`)
-	ch := next(t, c, "text", func(ch Change) bool { return ch.HasText })
-	if ch.Text != "two\nlines é 😀" {
-		t.Errorf("got %q", ch.Text)
+	ch := next(t, c, "text", func(ch Change) bool { return ch.Data[Text] != nil })
+	if string(ch.Data[Text]) != "two\nlines é 😀" {
+		t.Errorf("got %q", ch.Data[Text])
 	}
 	powershell(t, `Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Clipboard]::Clear()`)
-	next(t, c, "cleared", func(ch Change) bool { return !ch.HasText && !ch.Own && ch.Err == nil })
+	next(t, c, "cleared", func(ch Change) bool { return len(ch.Data) == 0 && !ch.Own && ch.Err == nil })
 
 	powershell(t, `Set-Clipboard -Path $env:windir`)
 	ch = next(t, c, "files", func(ch Change) bool { return slices.Contains(ch.Types, "CF_HDROP") })
-	if ch.HasText || ch.Own || ch.Err != nil {
+	if len(ch.Data) > 0 || ch.Own || ch.Err != nil {
 		t.Errorf("copied files: got %+v", ch)
 	}
 }
@@ -137,11 +141,12 @@ func TestSeesCopies(t *testing.T) {
 func TestGivesTextAtPaste(t *testing.T) {
 	c := open(t)
 	var reads atomic.Int32
-	if err := c.Offer(func() (string, error) {
+	if err := c.Offer(Offer{Formats: []string{Text}, Read: func(_ string, w io.Writer) error {
 		reads.Add(1)
 		time.Sleep(time.Second)
-		return "from another\ncomputer", nil
-	}); err != nil {
+		_, err := io.WriteString(w, "from another\ncomputer")
+		return err
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	next(t, c, "own content", func(ch Change) bool { return ch.Own })
@@ -173,14 +178,16 @@ func TestGivesTextAtPaste(t *testing.T) {
 
 func TestLocalCopyWins(t *testing.T) {
 	c := open(t)
-	c.Offer(func() (string, error) { return "", errors.New("the other computer is off") })
+	c.Offer(Offer{Formats: []string{Text}, Read: func(string, io.Writer) error {
+		return errors.New("the other computer is off")
+	}})
 	if got := powershell(t, `[Console]::Write((Get-Clipboard -Raw))`); got != "" {
 		t.Errorf("a failed read pasted %q", got)
 	}
 	if got := powershell(t, `Set-Clipboard local; [Console]::Write((Get-Clipboard -Raw))`); got != "local" {
 		t.Errorf("pasted %q", got)
 	}
-	next(t, c, "local copy", func(ch Change) bool { return ch.Text == "local" })
+	next(t, c, "local copy", func(ch Change) bool { return string(ch.Data[Text]) == "local" })
 	// Withdraw must not remove what another application copied.
 	if err := c.Withdraw(); err != nil {
 		t.Fatal(err)
@@ -193,8 +200,136 @@ func TestLocalCopyWins(t *testing.T) {
 func TestLargeText(t *testing.T) {
 	c := open(t)
 	want := strings.Repeat("0123456789abcdef", 50<<20/16)
-	c.Offer(func() (string, error) { return want, nil })
+	c.Offer(give(map[string][]byte{Text: []byte(want)}))
 	if got := powershell(t, `[Console]::Write((Get-Clipboard -Raw).Length)`); got != fmt.Sprint(len(want)) {
 		t.Errorf("pasted %s characters, want %d", got, len(want))
+	}
+}
+
+// give offers content that is here already.
+func give(data map[string][]byte) Offer {
+	o := Offer{Read: func(format string, w io.Writer) error {
+		_, err := w.Write(data[format])
+		return err
+	}}
+	for f := range data {
+		o.Formats = append(o.Formats, f)
+	}
+	return o
+}
+
+const forms = `Add-Type -AssemblyName System.Windows.Forms, System.Drawing; `
+
+func TestSeesImages(t *testing.T) {
+	c := open(t)
+	// 24 bits, as a bitmap without a PNG.
+	powershell(t, forms+`$b = New-Object Drawing.Bitmap 3, 2, ([Drawing.Imaging.PixelFormat]::Format24bppRgb)
+		$b.SetPixel(0, 0, [Drawing.Color]::Red); $b.SetPixel(2, 1, [Drawing.Color]::Blue); [Windows.Forms.Clipboard]::SetImage($b)`)
+	ch := next(t, c, "bitmap", func(ch Change) bool { return ch.Data[PNG] != nil })
+	img, err := decodeImage(ch.Data[PNG])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := image.NewNRGBA(image.Rect(0, 0, 3, 2))
+	for i := 3; i < len(want.Pix); i += 4 {
+		want.Pix[i] = 255
+	}
+	want.Pix[0], want.Pix[len(want.Pix)-2] = 255, 255
+	if !bytes.Equal(img.Pix, want.Pix) {
+		t.Errorf("formats %v, pixels %v, want %v", ch.Types, img.Pix, want.Pix)
+	}
+
+	// A PNG with transparency.
+	file, _ := encodePNG(testImage(20, 10, true))
+	path := filepath.Join(t.TempDir(), "in.png")
+	os.WriteFile(path, file, 0o600)
+	powershell(t, forms+`$d = New-Object Windows.Forms.DataObject
+		$d.SetData('PNG', $false, [IO.MemoryStream][IO.File]::ReadAllBytes('`+path+`')); [Windows.Forms.Clipboard]::SetDataObject($d, $true)`)
+	ch = next(t, c, "PNG", func(ch Change) bool { return ch.Data[PNG] != nil })
+	if !SameImage(ch.Data[PNG], file) {
+		t.Error("the PNG changed")
+	}
+}
+
+func TestGivesImages(t *testing.T) {
+	c := open(t)
+	dir := t.TempDir()
+	for _, transparent := range []bool{false, true} {
+		img := testImage(20, 10, transparent)
+		file, _ := encodePNG(img)
+		c.Offer(give(map[string][]byte{PNG: file}))
+		out := filepath.Join(dir, "out.png")
+		got := powershell(t, forms+`$s = [Windows.Forms.Clipboard]::GetData('PNG'); [IO.File]::WriteAllBytes('`+out+`', $s.ToArray())
+			$i = [Windows.Forms.Clipboard]::GetImage(); $i.Save('`+out+`.old.png')
+			Add-Type -AssemblyName PresentationCore; $w = [Windows.Clipboard]::GetImage(); [Console]::Write("$($i.Size) $($w.PixelWidth)x$($w.PixelHeight)")`)
+		if got != "{Width=20, Height=10} 20x10" {
+			t.Errorf("image: %s", got)
+		}
+		if b, _ := os.ReadFile(out); !bytes.HasPrefix(b, file) {
+			t.Error("the PNG changed")
+		}
+		// Old applications get the image on white.
+		old, err := os.ReadFile(out + ".old.png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, _ := decodeDIB(encodeDIB(img, false), -1)
+		wantFile, _ := encodePNG(want)
+		if !SameImage(old, wantFile) {
+			o, _ := decodeImage(old)
+			t.Errorf("transparent %v: the bitmap changed: %v, want %v, from %v", transparent, o.Pix[:16], want.Pix[:16], img.Pix[:16])
+		}
+		// Read the new bitmap type as another application does.
+		powershell(t, `Add-Type -TypeDefinition '
+using System; using System.Runtime.InteropServices;
+public class C {
+	[DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr h);
+	[DllImport("user32.dll")] static extern bool CloseClipboard();
+	[DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint f);
+	[DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr h);
+	[DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr h);
+	[DllImport("kernel32.dll")] static extern UIntPtr GlobalSize(IntPtr h);
+	public static void Save(uint f, string path) {
+		OpenClipboard(IntPtr.Zero); IntPtr h = GetClipboardData(f); byte[] b = new byte[(int)GlobalSize(h)];
+		Marshal.Copy(GlobalLock(h), b, 0, b.Length); GlobalUnlock(h); CloseClipboard(); System.IO.File.WriteAllBytes(path, b);
+	}
+}'; [C]::Save(17, '`+out+`.v5')`)
+		b, _ := os.ReadFile(out + ".v5")
+		if v5, err := decodeDIB(b, -1); err != nil || !bytes.Equal(v5.Pix, img.Pix) {
+			t.Errorf("transparent %v: the new bitmap type changed, %v", transparent, err)
+		}
+	}
+}
+
+func TestFormattedText(t *testing.T) {
+	c := open(t)
+	powershell(t, forms+`$d = New-Object Windows.Forms.DataObject
+		$h = "Version:0.9`+"`r`n"+`StartHTML:00000097`+"`r`n"+`EndHTML:00000170`+"`r`n"+`StartFragment:00000131`+"`r`n"+`EndFragment:00000134`+"`r`n"+`"
+		$d.SetText('plain'); $d.SetText('{\rtf1 \b bold}', 'Rtf')
+		$d.SetText($h + '<html><body><!--StartFragment--><b>bold</b><!--EndFragment--></body></html>', 'Html')
+		[Windows.Forms.Clipboard]::SetDataObject($d, $true)`)
+	ch := next(t, c, "formatted text", func(ch Change) bool { return ch.Data[HTML] != nil })
+	if !strings.Contains(string(ch.Data[HTML]), "<b>bold</b>") || string(ch.Data[RTF]) != `{\rtf1 \b bold}` || string(ch.Data[Text]) != "plain" {
+		t.Errorf("got %q", ch.Data)
+	}
+
+	c.Offer(give(map[string][]byte{Text: []byte("plain é"), HTML: normalizeHTML([]byte("<b>é</b>")), RTF: []byte(`{\rtf1 x}`)}))
+	got := powershell(t, forms+`$c = [Windows.Forms.Clipboard]; $h = [Text.Encoding]::UTF8.GetString([Text.Encoding]::Default.GetBytes($c::GetText('Html'))) # .NET reads it in a wrong way
+		[Console]::Write($h + '|' + $c::GetText('Rtf') + '|' + $c::GetText())`)
+	if !strings.Contains(got, fragmentStart+htmlCharset+"<b>é</b>"+fragmentEnd) || !strings.HasSuffix(got, `|{\rtf1 x}|plain é`) {
+		t.Errorf("pasted %q", got)
+	}
+}
+
+func TestSlowStaysOutOfHistory(t *testing.T) {
+	c := open(t)
+	for _, slow := range []bool{false, true} {
+		o := give(map[string][]byte{Text: []byte("x")})
+		o.Slow = slow
+		c.Offer(o)
+		got := powershell(t, forms+`[Console]::Write([Windows.Forms.Clipboard]::GetDataObject().GetFormats() -contains 'CanIncludeInClipboardHistory')`)
+		if got != map[bool]string{false: "False", true: "True"}[slow] {
+			t.Errorf("slow %v: excluded %s", slow, got)
+		}
 	}
 }

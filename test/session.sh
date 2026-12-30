@@ -62,3 +62,19 @@ other_paste() {
     *) timeout 5 wl-paste -n ;;
     esac
 }
+copy_file() { # copy_file <type> <file>
+    case $desktop in
+    x11) xclip -selection clipboard -t "$1" "$2" >/dev/null 2>&1 ;; # it stays, and must not keep a pipe open
+    gnome) js "$clipboard.set_content(imports.gi.St.ClipboardType.CLIPBOARD, '$1', new imports.gi.GLib.Bytes(imports.gi.GLib.file_get_contents('$2')[1]))" >/dev/null ;;
+    *) wl-copy -t "$1" <"$2" ;;
+    esac
+}
+paste_file() { # paste_file <type>: writes /tmp/pasted
+    case $desktop in
+    x11) timeout 10 xclip -selection clipboard -t "$1" -o >/tmp/pasted ;;
+    gnome)
+        js "$clipboard.get_content(imports.gi.St.ClipboardType.CLIPBOARD, '$1', (_, b) => { imports.gi.GLib.file_set_contents('/tmp/pasted', b.get_data()); })" >/dev/null
+        sleep 2 ;;
+    *) timeout 10 wl-paste -n -t "$1" >/tmp/pasted ;;
+    esac
+}

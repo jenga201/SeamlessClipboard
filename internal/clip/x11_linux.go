@@ -34,7 +34,7 @@ type x11 struct {
 
 	// The rest is used by the event loop only.
 
-	read    ReadFunc         // content we offer, nil if none
+	offer   *Offer           // content we offer, nil if none
 	setTime xproto.Timestamp // when we took or gave up the clipboard
 
 	reading *incoming
@@ -45,8 +45,9 @@ type x11 struct {
 type incoming struct {
 	change   Change
 	time     xproto.Timestamp
-	asked    xproto.Atom // format we are waiting for
-	parts    bool        // the text comes in parts
+	left     []part      // formats to read, the first one now
+	asked    xproto.Atom // type we are waiting for
+	parts    bool        // the content comes in parts
 	data     []byte
 	deadline time.Time
 }
@@ -60,8 +61,12 @@ type target struct {
 // outgoing is content that goes to an application in parts.
 type outgoing struct {
 	format   xproto.Atom
-	rest     string
+	ready    bool   // the application took the last part
+	waiting  bool   // next is a part that did not go out yet
+	next     []byte // empty for the end
 	deadline time.Time
+	taken    chan struct{} // gets a value when next went out
+	gone     chan struct{} // closed when the transfer ended
 }
 
 func openX11() (Clipboard, error) {
@@ -97,7 +102,7 @@ func (x *x11) setup() error {
 	if _, err := xfixes.QueryVersion(x.conn, 5, 0).Reply(); err != nil {
 		return err
 	}
-	for _, name := range append([]string{"CLIPBOARD", "TARGETS", "TIMESTAMP", "INCR", transferProperty, Marker}, textTypes...) {
+	for _, name := range append([]string{"CLIPBOARD", "TARGETS", "TIMESTAMP", "INCR", transferProperty, Marker}, offerTypes(Formats)...) {
 		r, err := xproto.InternAtom(x.conn, false, uint16(len(name)), name).Reply()
 		if err != nil {
 			return err
@@ -123,17 +128,17 @@ func (x *x11) setup() error {
 			xfixes.SelectionEventMaskSelectionClientClose).Check()
 }
 
-func (x *x11) Offer(read ReadFunc) error {
+func (x *x11) Offer(o Offer) error {
 	return x.call(func() {
-		x.read = read
+		x.offer = &o
 		x.touch()
 	})
 }
 
 func (x *x11) Withdraw() error {
 	return x.call(func() {
-		if x.read != nil {
-			x.read = nil
+		if x.offer != nil {
+			x.offer = nil
 			x.touch()
 		}
 	})
@@ -149,7 +154,7 @@ func (x *x11) touch() {
 // setOwner makes the clipboard ours, or empties it if we offer nothing.
 func (x *x11) setOwner(now xproto.Timestamp) {
 	owner := x.win
-	if x.read == nil {
+	if x.offer == nil {
 		r, err := xproto.GetSelectionOwner(x.conn, x.atoms["CLIPBOARD"]).Reply()
 		if err != nil || r.Owner != x.win {
 			return // something else was copied
@@ -208,10 +213,10 @@ func (x *x11) run() {
 			f()
 		case now := <-tick.C:
 			if x.reading != nil && now.After(x.reading.deadline) {
-				x.fail(errStalled)
+				x.partDone(nil, errStalled)
 			}
 			for t, o := range x.sending {
-				if now.After(o.deadline) {
+				if o.waiting && now.After(o.deadline) {
 					x.stopSending(t)
 				}
 			}
@@ -224,7 +229,10 @@ func (x *x11) handle(ev xgb.Event) {
 	case xproto.PropertyNotifyEvent:
 		if ev.Window != x.win {
 			if ev.State == xproto.PropertyDelete {
-				x.sendPart(target{ev.Window, ev.Atom})
+				if o := x.sending[target{ev.Window, ev.Atom}]; o != nil {
+					o.ready = true
+					x.sendPart(target{ev.Window, ev.Atom}, o)
+				}
 			}
 			return
 		}
@@ -257,14 +265,14 @@ func (x *x11) changed(ev xfixes.SelectionNotifyEvent) {
 	case x.win:
 		x.changes <- Change{Own: true}
 	case xproto.WindowNone:
-		if ev.SelectionTimestamp == x.setTime && x.read == nil {
+		if ev.SelectionTimestamp == x.setTime && x.offer == nil {
 			x.changes <- Change{Own: true} // Withdraw
 			return
 		}
-		x.read = nil
+		x.offer = nil
 		x.changes <- Change{} // cleared, or the application closed
 	default:
-		x.read = nil
+		x.offer = nil
 		x.reading = &incoming{time: ev.SelectionTimestamp}
 		x.ask("TARGETS")
 	}
@@ -272,66 +280,72 @@ func (x *x11) changed(ev xfixes.SelectionNotifyEvent) {
 
 func (x *x11) ask(format string) {
 	r := x.reading
-	r.asked = x.atoms[format]
+	r.asked, r.parts, r.data = x.atom(format), false, nil
 	r.deadline = time.Now().Add(stallTimeout)
 	xproto.DeleteProperty(x.conn, x.win, x.atoms[transferProperty])
 	xproto.ConvertSelection(x.conn, x.win, x.atoms["CLIPBOARD"], r.asked,
 		x.atoms[transferProperty], r.time)
 }
 
-func (x *x11) report() {
+// partDone handles the end of one format, and asks for the next one.
+func (x *x11) partDone(data []byte, err error) {
+	r := x.reading
+	if len(r.left) == 0 { // the list of formats failed
+		r.change.Err = err
+	} else {
+		p := r.left[0]
+		if r.left = r.left[1:]; err == nil {
+			data, err = p.convert(data)
+		}
+		r.change.add(p.format, data, err)
+	}
+	x.readNext()
+}
+
+func (x *x11) readNext() {
+	if r := x.reading; len(r.left) > 0 {
+		x.ask(r.left[0].typ)
+		return
+	}
 	c := x.reading.change
 	x.reading = nil
 	x.changes <- c
-}
-
-func (x *x11) fail(err error) {
-	x.reading.change.Err = err
-	x.report()
 }
 
 // received handles the answer to ask.
 func (x *x11) received(ev xproto.SelectionNotifyEvent) {
 	r := x.reading
 	if ev.Property == xproto.AtomNone {
-		x.fail(errors.New("the application refused to give the content"))
+		x.partDone(nil, errors.New("the application refused to give the content"))
 		return
 	}
 	data, typ, err := x.takeProperty()
 	switch {
 	case err != nil:
-		x.fail(err)
+		x.partDone(nil, err)
 	case ev.Target == x.atoms["TARGETS"]:
 		var types []string
 		for ; len(data) >= 4; data = data[4:] {
 			types = append(types, x.atomName(xproto.Atom(xgb.Get32(data))))
 		}
-		r.change = newChange(types)
-		if t := textType(types); t != "" && !r.change.Own {
-			x.ask(t)
-			return
+		if r.change = newChange(types); !r.change.Own {
+			r.left = partsOf(types)
 		}
-		x.report()
+		x.readNext()
 	case typ == x.atoms["INCR"]:
 		// takeProperty deleted the property, which asks for the first part.
 		r.parts = true
 		r.deadline = time.Now().Add(stallTimeout)
 	default:
-		r.change.Text, r.change.HasText = normalize(data), true
-		x.report()
+		x.partDone(data, nil)
 	}
 }
 
 func (x *x11) receivePart() {
 	r := x.reading
 	data, _, err := x.takeProperty()
-	if err != nil {
-		x.fail(err)
-		return
-	}
-	if len(data) == 0 {
-		r.change.Text, r.change.HasText = normalize(r.data), true
-		x.report()
+	if err != nil || len(data) == 0 {
+		x.partDone(r.data, err)
 		return
 	}
 	r.data = append(r.data, data...)
@@ -355,6 +369,20 @@ func (x *x11) takeProperty() (data []byte, typ xproto.Atom, err error) {
 	}
 }
 
+// atom gives the number of a type. The types of images that need a change to
+// PNG are not known from the start.
+func (x *x11) atom(name string) xproto.Atom {
+	if a, ok := x.atoms[name]; ok {
+		return a
+	}
+	r, err := xproto.InternAtom(x.conn, false, uint16(len(name)), name).Reply()
+	if err != nil {
+		return xproto.AtomNone
+	}
+	x.atoms[name] = r.Atom
+	return r.Atom
+}
+
 func (x *x11) atomName(a xproto.Atom) string {
 	if n, ok := x.names[a]; ok {
 		return n
@@ -374,64 +402,121 @@ func (x *x11) serve(ev xproto.SelectionRequestEvent) {
 	}
 	name := x.names[ev.Target]
 	switch {
-	case x.read == nil:
+	case x.offer == nil:
 		x.refuse(ev)
 	case name == "TARGETS":
 		var b []byte
-		for _, n := range append([]string{"TARGETS", "TIMESTAMP", Marker}, textTypes...) {
+		for _, n := range append([]string{"TARGETS", "TIMESTAMP", Marker}, offerTypes(x.offer.Formats)...) {
 			b = binary.LittleEndian.AppendUint32(b, uint32(x.atoms[n]))
 		}
 		x.answer(ev, xproto.AtomAtom, 32, b)
 	case name == "TIMESTAMP":
 		x.answer(ev, xproto.AtomInteger, 32, binary.LittleEndian.AppendUint32(nil, uint32(x.setTime)))
-	case slices.Contains(textTypes, name):
-		read := x.read
+	case slices.Contains(offerTypes(x.offer.Formats), name):
+		o := x.offer
 		go func() {
-			text, err := read()
-			x.call(func() {
-				switch {
-				case err != nil:
-					x.refuse(ev)
-				case len(text) <= maxPart:
-					x.answer(ev, ev.Target, 8, []byte(text))
-				default:
-					x.sendParts(ev, text)
-				}
-			})
+			p := &x11Paste{x: x, ev: ev}
+			p.end(o.Read(formatOf(name), p))
 		}()
 	default:
 		x.refuse(ev) // we do not have this format
 	}
 }
 
-func (x *x11) sendParts(ev xproto.SelectionRequestEvent, text string) {
+// x11Paste writes content to an application. It is not used by the event loop.
+type x11Paste struct {
+	x   *x11
+	ev  xproto.SelectionRequestEvent
+	buf []byte
+	out *outgoing // set when the content is too long for one answer
+}
+
+func (p *x11Paste) Write(b []byte) (int, error) {
+	if p.out == nil && len(p.buf)+len(b) <= maxPart {
+		p.buf = append(p.buf, b...)
+		return len(b), nil
+	}
+	if p.out == nil {
+		p.out = &outgoing{format: p.ev.Target, taken: make(chan struct{}, 1), gone: make(chan struct{})}
+		if err := p.x.call(func() { p.x.startSending(p.ev, p.out) }); err != nil {
+			return 0, err
+		}
+		if len(p.buf) > 0 {
+			if err := p.send(p.buf); err != nil {
+				return 0, err
+			}
+		}
+	}
+	for part := range slices.Chunk(b, maxPart) {
+		if err := p.send(part); err != nil {
+			return 0, err
+		}
+	}
+	return len(b), nil
+}
+
+// send waits until the application is ready for the part.
+func (p *x11Paste) send(part []byte) error {
+	err := p.x.call(func() {
+		t := target{p.ev.Requestor, p.ev.Property}
+		if p.x.sending[t] != p.out {
+			return // it ended
+		}
+		p.out.next, p.out.waiting = part, true
+		p.out.deadline = time.Now().Add(stallTimeout)
+		p.x.sendPart(t, p.out)
+	})
+	if err != nil {
+		return err
+	}
+	select {
+	case <-p.out.taken:
+		return nil
+	case <-p.out.gone:
+		return errStalled
+	case <-p.x.done:
+		return p.x.err
+	}
+}
+
+func (p *x11Paste) end(err error) {
+	switch {
+	case p.out != nil:
+		p.send(nil) // there is no way to report an error now
+	case err != nil:
+		p.x.call(func() { p.x.refuse(p.ev) })
+	default:
+		p.x.call(func() { p.x.answer(p.ev, p.ev.Target, 8, p.buf) })
+	}
+}
+
+func (x *x11) startSending(ev xproto.SelectionRequestEvent, o *outgoing) {
+	t := target{ev.Requestor, ev.Property}
+	if old := x.sending[t]; old != nil {
+		close(old.gone)
+	}
 	// The application deletes the property when it is ready for a part.
 	xproto.ChangeWindowAttributes(x.conn, ev.Requestor, xproto.CwEventMask,
 		[]uint32{xproto.EventMaskPropertyChange})
-	x.sending[target{ev.Requestor, ev.Property}] = &outgoing{
-		format:   ev.Target,
-		rest:     text,
-		deadline: time.Now().Add(stallTimeout),
-	}
-	x.answer(ev, x.atoms["INCR"], 32, binary.LittleEndian.AppendUint32(nil, uint32(len(text))))
+	x.sending[t] = o
+	x.answer(ev, x.atoms["INCR"], 32, binary.LittleEndian.AppendUint32(nil, maxPart)) // at least this much
 }
 
-func (x *x11) sendPart(t target) {
-	o := x.sending[t]
-	if o == nil {
+func (x *x11) sendPart(t target, o *outgoing) {
+	if !o.ready || !o.waiting {
 		return
 	}
-	part := o.rest[:min(len(o.rest), maxPart)]
-	o.rest = o.rest[len(part):]
-	o.deadline = time.Now().Add(stallTimeout)
 	xproto.ChangeProperty(x.conn, xproto.PropModeReplace, t.window, t.property, o.format,
-		8, uint32(len(part)), []byte(part))
-	if part == "" { // an empty part is the end
+		8, uint32(len(o.next)), o.next)
+	o.ready, o.waiting = false, false
+	o.taken <- struct{}{}
+	if len(o.next) == 0 { // an empty part is the end
 		x.stopSending(t)
 	}
 }
 
 func (x *x11) stopSending(t target) {
+	close(x.sending[t].gone)
 	delete(x.sending, t)
 	for other := range x.sending {
 		if other.window == t.window {

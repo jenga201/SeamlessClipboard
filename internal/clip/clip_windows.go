@@ -1,10 +1,12 @@
 package clip
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -17,6 +19,7 @@ import (
 var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
 
 	procAddClipboardFormatListener = user32.NewProc("AddClipboardFormatListener")
 	procCloseClipboard             = user32.NewProc("CloseClipboard")
@@ -37,6 +40,10 @@ var (
 	procSetClipboardData           = user32.NewProc("SetClipboardData")
 	procSetTimer                   = user32.NewProc("SetTimer")
 	procKillTimer                  = user32.NewProc("KillTimer")
+	procGetDC                      = user32.NewProc("GetDC")
+	procReleaseDC                  = user32.NewProc("ReleaseDC")
+	procCreateDIBitmap             = gdi32.NewProc("CreateDIBitmap")
+	procDeleteObject               = gdi32.NewProc("DeleteObject")
 	procGlobalAlloc                = kernel32.NewProc("GlobalAlloc")
 	procGlobalFree                 = kernel32.NewProc("GlobalFree")
 	procGlobalLock                 = kernel32.NewProc("GlobalLock")
@@ -45,8 +52,11 @@ var (
 )
 
 const (
+	cfBitmap      = 2
+	cfDIB         = 8
 	cfUnicodeText = 13
 	cfHDrop       = 15 // copied files
+	cfDIBV5       = 17
 
 	wmRenderFormat     = 0x0305
 	wmRenderAllFormats = 0x0306
@@ -69,8 +79,8 @@ const (
 
 // standardFormats names the formats without a registered name.
 var standardFormats = map[uint32]string{
-	1: "CF_TEXT", 2: "CF_BITMAP", 7: "CF_OEMTEXT", 8: "CF_DIB",
-	cfUnicodeText: "CF_UNICODETEXT", cfHDrop: "CF_HDROP", 16: "CF_LOCALE", 17: "CF_DIBV5",
+	1: "CF_TEXT", cfBitmap: "CF_BITMAP", 7: "CF_OEMTEXT", cfDIB: "CF_DIB",
+	cfUnicodeText: "CF_UNICODETEXT", cfHDrop: "CF_HDROP", 16: "CF_LOCALE", cfDIBV5: "CF_DIBV5",
 }
 
 // win is the Windows clipboard. All clipboard calls run on one thread, which
@@ -82,10 +92,11 @@ type win struct {
 	done    chan struct{}
 	err     error // set before changes is closed
 
-	marker  uint32
-	noCloud uint32
-	read    ReadFunc // content we offer, nil if none
-	ownSeq  uint32   // clipboard number after our last change
+	marker, noCloud, history uint32
+	html, rtf, png           uint32
+
+	offer  *Offer // content we offer, nil if none
+	ownSeq uint32 // clipboard number after our last change
 }
 
 // Open connects to the clipboard. Windows has one backend, "auto".
@@ -110,29 +121,56 @@ func (w *win) Name() string           { return "Windows" }
 func (w *win) Changes() <-chan Change { return w.changes }
 func (w *win) Err() error             { return w.err }
 
-func (w *win) Offer(read ReadFunc) error {
+func (w *win) Offer(o Offer) error {
 	return w.call(func() error {
 		return w.set(func() error {
 			// No data: Windows asks for it with WM_RENDERFORMAT when an
 			// application pastes.
-			setData(cfUnicodeText, 0)
+			for _, f := range Formats {
+				if slices.Contains(o.Formats, f) {
+					for _, id := range w.formats(f) {
+						setData(id, 0)
+					}
+				}
+			}
 			// Windows can also send its clipboard history to other devices
 			// through Microsoft. Our content must stay on the LAN.
 			if err := setBytes(w.noCloud, make([]byte, 4)); err != nil {
 				return err
 			}
+			// The history of this computer would get all content at once.
+			if o.Slow {
+				if err := setBytes(w.history, make([]byte, 4)); err != nil {
+					return err
+				}
+			}
 			if err := setBytes(w.marker, []byte{1}); err != nil {
 				return err
 			}
-			w.read = read
+			w.offer = &o
 			return nil
 		})
 	})
 }
 
+// formats gives the Windows formats for a format.
+func (w *win) formats(format string) []uint32 {
+	switch format {
+	case Text:
+		return []uint32{cfUnicodeText}
+	case HTML:
+		return []uint32{w.html}
+	case RTF:
+		return []uint32{w.rtf}
+	}
+	// Windows can make one bitmap type from another, but it does not handle
+	// transparency: a transparent background becomes black.
+	return []uint32{w.png, cfDIB, cfBitmap, cfDIBV5}
+}
+
 func (w *win) Withdraw() error {
 	return w.call(func() error {
-		if w.read == nil || !w.isOwner() {
+		if w.offer == nil || !w.isOwner() {
 			return nil
 		}
 		return w.set(func() error { return nil })
@@ -228,12 +266,14 @@ func (w *win) run(ready chan<- error) {
 }
 
 func (w *win) setup() error {
-	var err error
-	if w.marker, err = registerFormat(Marker); err != nil {
-		return err
-	}
-	if w.noCloud, err = registerFormat("CanUploadToCloudClipboard"); err != nil {
-		return err
+	for name, id := range map[string]*uint32{
+		Marker: &w.marker, "CanUploadToCloudClipboard": &w.noCloud, "CanIncludeInClipboardHistory": &w.history,
+		"HTML Format": &w.html, "Rich Text Format": &w.rtf, "PNG": &w.png,
+	} {
+		var err error
+		if *id, err = registerFormat(name); err != nil {
+			return err
+		}
 	}
 	var instance windows.Handle
 	if err := windows.GetModuleHandleEx(0, nil, &instance); err != nil {
@@ -284,7 +324,7 @@ func (w *win) wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		w.render(uint32(wParam))
 		return 0
 	case wmDestroyClipboard:
-		w.read = nil
+		w.offer = nil
 		return 0
 	case wmRenderAllFormats:
 		return 0 // the program ends; content we do not have is lost
@@ -293,20 +333,47 @@ func (w *win) wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	return r
 }
 
-func (w *win) render(format uint32) {
-	if w.read == nil || format != cfUnicodeText {
+// render gives one format to the application that pastes. It gets nothing if
+// there is an error.
+func (w *win) render(id uint32) {
+	if w.offer == nil {
 		return
 	}
-	text, err := w.read()
-	if err != nil {
-		return // the application gets an empty paste
+	for _, f := range w.offer.Formats {
+		if !slices.Contains(w.formats(f), id) {
+			continue
+		}
+		var b bytes.Buffer
+		if w.offer.Read(f, &b) != nil {
+			return
+		}
+		data := b.Bytes()
+		switch id {
+		case cfUnicodeText:
+			data = toUTF16(b.String())
+		case w.html:
+			data = append(toWindowsHTML(data), 0)
+		case w.rtf:
+			data = append(data, 0)
+		case cfDIB, cfBitmap, cfDIBV5:
+			img, err := decodeImage(data)
+			if err != nil {
+				return
+			}
+			data = encodeDIB(img, id == cfDIBV5)
+			if id == cfBitmap {
+				setBitmap(data)
+				return
+			}
+		}
+		setBytes(id, data)
+		return
 	}
-	setText(text)
 }
 
 func (w *win) changed() {
 	seq, _, _ := procGetClipboardSequenceNumber.Call()
-	if uint32(seq) == w.ownSeq || w.read != nil && w.isOwner() {
+	if uint32(seq) == w.ownSeq || w.offer != nil && w.isOwner() {
 		w.changes <- Change{Own: true}
 		return
 	}
@@ -314,35 +381,66 @@ func (w *win) changed() {
 		w.changes <- Change{Err: err}
 		return
 	}
-	c := readChange()
+	c, convert := w.readChange()
 	procCloseClipboard.Call()
-	w.changes <- c
+	// This can take a while. Other applications must not wait for it.
+	convert()
+	w.changes <- *c
 }
 
-// readChange reads the clipboard, which must be open.
-func readChange() Change {
+// readChange reads the clipboard, which must be open. The function that it
+// returns changes the content to our formats.
+func (w *win) readChange() (*Change, func()) {
+	var ids []uint32
 	var types []string
-	var hasText, hasFiles bool
 	for f := uintptr(0); ; {
 		f, _, _ = procEnumClipboardFormats.Call(f)
 		if f == 0 {
 			break
 		}
+		ids = append(ids, uint32(f))
 		types = append(types, formatName(uint32(f)))
-		hasText = hasText || f == cfUnicodeText
-		hasFiles = hasFiles || f == cfHDrop
 	}
 	c := newChange(types)
-	if c.Own || !hasText || hasFiles {
-		return c
+	if c.Own || slices.Contains(ids, cfHDrop) {
+		return &c, func() {}
 	}
-	text, err := getText()
-	if err != nil {
-		c.Err = err
-		return c
+	type content struct {
+		format string
+		data   []byte
+		err    error
+		change func([]byte) ([]byte, error)
 	}
-	c.Text, c.HasText = text, true
-	return c
+	var all []content
+	read := func(format string, id uint32, change func([]byte) ([]byte, error)) {
+		if slices.Contains(ids, id) {
+			data, err := getBytes(id)
+			all = append(all, content{format, data, err, change})
+		}
+	}
+	read(Text, cfUnicodeText, fromUTF16)
+	read(HTML, w.html, fromWindowsHTML)
+	read(RTF, w.rtf, func(b []byte) ([]byte, error) { return bytes.TrimRight(b, "\x00"), nil })
+	if slices.Contains(ids, w.png) {
+		read(PNG, w.png, func(b []byte) ([]byte, error) { return b, nil })
+	} else if i := slices.IndexFunc(ids, func(id uint32) bool { return id == cfDIB || id == cfDIBV5 }); i >= 0 {
+		// The first one is from the application. Windows makes the other.
+		read(PNG, ids[i], func(b []byte) ([]byte, error) {
+			img, err := decodeDIB(b, -1)
+			if err != nil {
+				return nil, err
+			}
+			return encodePNG(img)
+		})
+	}
+	return &c, func() {
+		for _, p := range all {
+			if p.err == nil {
+				p.data, p.err = p.change(p.data)
+			}
+			c.add(p.format, p.data, p.err)
+		}
+	}
 }
 
 func formatName(f uint32) string {
@@ -369,35 +467,40 @@ func registerFormat(name string) (uint32, error) {
 	return uint32(f), nil
 }
 
-func getText() (string, error) {
-	h, _, err := procGetClipboardData.Call(cfUnicodeText)
+func getBytes(id uint32) ([]byte, error) {
+	h, _, err := procGetClipboardData.Call(uintptr(id))
 	if h == 0 {
-		return "", fmt.Errorf("GetClipboardData: %w", err)
+		return nil, fmt.Errorf("GetClipboardData: %w", err)
 	}
 	size, _, _ := procGlobalSize.Call(h)
 	p, _, err := procGlobalLock.Call(h)
 	if p == 0 {
-		return "", fmt.Errorf("GlobalLock: %w", err)
+		return nil, fmt.Errorf("GlobalLock: %w", err)
 	}
 	defer procGlobalUnlock.Call(h)
-	units := unsafe.Slice((*uint16)(pointer(p)), size/2)
-	for i, u := range units {
+	return bytes.Clone(unsafe.Slice((*byte)(pointer(p)), size)), nil
+}
+
+func fromUTF16(b []byte) ([]byte, error) {
+	units := make([]uint16, 0, len(b)/2)
+	for ; len(b) >= 2; b = b[2:] {
+		u := binary.LittleEndian.Uint16(b)
 		if u == 0 {
-			units = units[:i]
 			break
 		}
+		units = append(units, u)
 	}
 	return normalize([]byte(string(utf16.Decode(units)))), nil
 }
 
-func setText(text string) error {
+func toUTF16(text string) []byte {
 	// Many Windows applications need \r\n line ends.
 	units := utf16.Encode([]rune(strings.ReplaceAll(text, "\n", "\r\n")))
 	b := make([]byte, 0, 2*len(units)+2)
 	for _, u := range units {
 		b = binary.LittleEndian.AppendUint16(b, u)
 	}
-	return setBytes(cfUnicodeText, append(b, 0, 0))
+	return append(b, 0, 0)
 }
 
 func setBytes(format uint32, b []byte) error {
@@ -417,6 +520,18 @@ func setBytes(format uint32, b []byte) error {
 		return errors.New("SetClipboardData failed")
 	}
 	return nil // Windows owns the memory now
+}
+
+// setBitmap gives a bitmap of the old type as a graphics object.
+func setBitmap(dib []byte) {
+	screen, _, _ := procGetDC.Call(0)
+	defer procReleaseDC.Call(0, screen)
+	const cbmInit = 4 // use the pixels
+	h, _, _ := procCreateDIBitmap.Call(screen, uintptr(unsafe.Pointer(&dib[0])), cbmInit,
+		uintptr(unsafe.Pointer(&dib[infoHeader])), uintptr(unsafe.Pointer(&dib[0])), 0)
+	if h != 0 && !setData(cfBitmap, h) {
+		procDeleteObject.Call(h)
+	}
 }
 
 func setData(format uint32, h uintptr) bool {

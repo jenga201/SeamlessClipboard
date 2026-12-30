@@ -5,7 +5,9 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -18,7 +20,7 @@ const usage = `Usage: clipprobe [flags] <command>
   test         check both directions, step by step
   watch        print each clipboard change until Ctrl+C
   set <text>   put text on the clipboard and serve it until Ctrl+C; prints each
-               time an application asks for the text
+               time an application asks for it. Use "" for no text
 
 The content of the clipboard is never printed, only its size and formats.
 
@@ -29,6 +31,9 @@ func main() {
 	backend := flag.String("backend", "auto", "auto, or on Linux wayland or x11")
 	delay := flag.Duration("delay", 0, "wait this long before giving text to an application, like a slow network")
 	repeat := flag.Int("repeat", 1, "with set: offer the text this many times over, to test large text")
+	html := flag.String("html", "", "with set: also offer this formatted text")
+	image := flag.String("image", "", "with set: also offer this PNG file")
+	save := flag.String("save", "", "with watch: write the content of each change to this folder")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
 		flag.PrintDefaults()
@@ -39,13 +44,23 @@ func main() {
 	case cmd == "test" && flag.NArg() == 1:
 		run = test
 	case cmd == "watch" && flag.NArg() == 1:
-		run = watch
+		run = func(c clip.Clipboard) error { return watch(c, *save) }
 	case cmd == "set" && flag.NArg() == 2:
 		run = func(c clip.Clipboard) error {
-			if err := c.Offer(serve(strings.Repeat(flag.Arg(1), *repeat), *delay)); err != nil {
+			content := map[string][]byte{
+				clip.Text: []byte(strings.Repeat(flag.Arg(1), *repeat)),
+				clip.HTML: []byte(*html),
+			}
+			if *image != "" {
+				var err error
+				if content[clip.PNG], err = os.ReadFile(*image); err != nil {
+					return err
+				}
+			}
+			if err := c.Offer(serve(content, *delay)); err != nil {
 				return err
 			}
-			return watch(c)
+			return watch(c, "")
 		}
 	default:
 		flag.Usage()
@@ -72,21 +87,35 @@ func env(name string) string {
 	return name + " not set"
 }
 
-// serve gives text when an application asks for it, and prints the request.
-func serve(text string, delay time.Duration) func() (string, error) {
-	return func() (string, error) {
-		log("an application asked for the text")
+// serve gives content when an application asks for it, and prints the request.
+func serve(content map[string][]byte, delay time.Duration) clip.Offer {
+	o := clip.Offer{Read: func(format string, w io.Writer) error {
+		log("an application asked for " + format)
 		time.Sleep(delay)
-		return text, nil
+		_, err := w.Write(content[format])
+		return err
+	}}
+	for _, f := range clip.Formats {
+		if len(content[f]) > 0 {
+			o.Formats = append(o.Formats, f)
+		}
 	}
+	return o
 }
 
 func log(line string) {
 	fmt.Printf("%s  %s\n", time.Now().Format("15:04:05.000"), line)
 }
 
-func watch(c clip.Clipboard) error {
+func watch(c clip.Clipboard, save string) error {
 	for ch := range c.Changes() {
+		if save != "" {
+			for f, data := range ch.Data {
+				if err := os.WriteFile(filepath.Join(save, filepath.Base(f)), data, 0o600); err != nil {
+					return err
+				}
+			}
+		}
 		log(describe(ch))
 	}
 	return c.Err()
@@ -101,23 +130,29 @@ func describe(ch clip.Change) string {
 		return "own content"
 	case len(ch.Types) == 0:
 		return "empty"
-	case !ch.HasText:
-		return "changed, no text" + formats
+	case len(ch.Data) == 0:
+		return "changed, nothing to share" + formats
 	}
-	return fmt.Sprintf("changed, %d bytes of text%s", len(ch.Text), formats)
+	line := "changed"
+	for _, f := range clip.Formats {
+		if data, ok := ch.Data[f]; ok {
+			line += fmt.Sprintf(", %d bytes of %s", len(data), f)
+		}
+	}
+	return line + formats
 }
 
 func test(c clip.Clipboard) error {
 	fmt.Print("\n1. Copy some text in any application (60 seconds).\n")
 	if err := wait(c, 60*time.Second, func(ch clip.Change) bool {
-		return ch.HasText
+		return len(ch.Data[clip.Text]) > 0
 	}); err != nil {
 		return fmt.Errorf("no copied text was seen: %w", err)
 	}
 	fmt.Println("   OK: the copy was seen from the background.")
 
 	text := "Seamless Clipboard test " + time.Now().Format("15:04:05")
-	if err := c.Offer(serve(text, 0)); err != nil {
+	if err := c.Offer(serve(map[string][]byte{clip.Text: []byte(text)}, 0)); err != nil {
 		return err
 	}
 	if err := wait(c, 5*time.Second, func(ch clip.Change) bool { return ch.Own }); err != nil {
@@ -125,7 +160,7 @@ func test(c clip.Clipboard) error {
 	}
 	fmt.Printf("\n2. Paste in any application. You must see: %s\n", text)
 	fmt.Println("   Press Ctrl+C when you are done.")
-	return watch(c)
+	return watch(c, "")
 }
 
 func wait(c clip.Clipboard, d time.Duration, want func(clip.Change) bool) error {

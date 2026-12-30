@@ -8,8 +8,8 @@ package clip
 
 import (
 	"errors"
+	"io"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -24,16 +24,22 @@ var errStalled = errors.New("the application did not answer")
 
 // Change is one clipboard change.
 type Change struct {
-	Types   []string // offered formats
-	Text    string   // plain text, with \n line ends
-	HasText bool     // Text was read; false for images and files
-	Own     bool     // this program set the content
-	Err     error    // the text could not be read
+	Types []string          // formats of the system
+	Data  map[string][]byte // content, by the names in Formats; empty for files
+	Own   bool              // this program set the content
+	Err   error             // there is content for Data, but it could not be read
 }
 
-// ReadFunc gives the text of an offer. It is called when an application asks
-// for the text, possibly several times and at the same time.
-type ReadFunc func() (string, error)
+// Offer is content for the clipboard.
+type Offer struct {
+	Formats []string
+	Slow    bool // not all content is on this computer yet
+
+	// Read writes the content in one format. It is called when an application
+	// asks for it, possibly several times and at the same time. It must stop
+	// when a write fails: the application does not want the rest.
+	Read func(format string, w io.Writer) error
+}
 
 // Clipboard is a connection to the clipboard. The process must keep running
 // while its content is on the clipboard.
@@ -44,9 +50,10 @@ type Clipboard interface {
 	// It is closed when the connection ends.
 	Changes() <-chan Change
 
-	// Offer puts text on the clipboard. An application that pastes waits
-	// until read returns, and gets nothing if it returns an error.
-	Offer(read ReadFunc) error
+	// Offer puts content on the clipboard. An application that pastes waits
+	// for Read. If Read fails before it wrote anything, the application gets
+	// nothing.
+	Offer(Offer) error
 
 	// Withdraw empties the clipboard if it still has the last offer.
 	Withdraw() error
@@ -56,13 +63,16 @@ type Clipboard interface {
 }
 
 func newChange(types []string) Change {
-	return Change{Types: types, Own: slices.Contains(types, Marker)}
+	return Change{Types: types, Own: slices.Contains(types, Marker), Data: map[string][]byte{}}
 }
 
-// normalize makes text the same on all systems: valid UTF-8 with \n line ends,
-// and without the ending zero that some applications add.
-func normalize(b []byte) string {
-	s := strings.ToValidUTF8(string(b), "\uFFFD")
-	s = strings.TrimRight(s, "\x00")
-	return strings.ReplaceAll(s, "\r\n", "\n")
+// add keeps content that was read. An error counts only if nothing else can be
+// read: some applications offer formats that they cannot give.
+func (c *Change) add(format string, data []byte, err error) {
+	if err == nil && len(data) > 0 {
+		c.Data[format] = data
+		c.Err = nil
+	} else if len(c.Data) == 0 && c.Err == nil {
+		c.Err = err
+	}
 }
