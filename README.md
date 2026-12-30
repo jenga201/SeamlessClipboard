@@ -65,11 +65,12 @@ the time after an application closes, or for a clipboard history. The program ca
 | Who asks without a paste | For what | State |
 |---|---|---|
 | GNOME | Text of any size. It keeps at most 4 MB, but this program gets the whole text for it | Tested, 20 MB on GNOME 50 |
+| Cinnamon | Text | Tested on Cinnamon 6.4 with X11, up to 50 MB |
 | GNOME | One image, if there is no text. It keeps at most 200 MB | Expected, from the source code of GNOME |
 | KDE clipboard history (Klipper) | Text | Tested on Plasma 5.27, with short text |
 | KDE clipboard history (Klipper) | Images: no, unless you change its settings | Expected, from its source code |
 | Windows clipboard history (Win+V) | Not known yet | Not tested |
-| X11, Sway, and KDE without the history | Nothing | Tested |
+| Sway, KDE without the history, and X11 without a desktop | Nothing | Tested |
 
 **Worst case:** the size of the content, times the number of other computers. Examples for one Windows computer and
 three GNOME computers, when you copy on Windows:
@@ -106,7 +107,7 @@ While an application waits for long text from another computer, it can look froz
 | Desktop | How it works |
 |---|---|
 | Windows 11 | Clipboard listener and delayed rendering |
-| X11 | XFixes |
+| X11, also Cinnamon 6.4 | XFixes |
 | Sway 1.9, KDE Plasma 5.27 | `wlr-data-control-unstable-v1` |
 | Sway 1.11, KDE Plasma 6.6 | `ext-data-control-v1` |
 | GNOME 46 and 50 on Wayland | XFixes through Xwayland. GNOME has no data-control protocol |
